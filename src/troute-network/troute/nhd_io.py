@@ -1111,6 +1111,23 @@ def _interpolate_one(df, interpolation_limit, frequency):
                        )
     return interp_out
 
+def _timeslice_time(timeslice_file):
+    """Time of a TimeSlice file from its name 'YYYY-mm-dd_HH:MM:SS.15min.<...>TimeSlice.ncdf' (None if not readable)."""
+    try:
+        return datetime.strptime(pathlib.Path(timeslice_file).name.split('.')[0], '%Y-%m-%d_%H:%M:%S')
+    except ValueError:
+        return None
+
+
+def _has_timeslices_from_t0(timeslice_files, t0):
+    """True if at least one TimeSlice file is at or after t0 (files before t0 are the look-back pad).
+    A file whose name has no readable time counts as True, so such files are still read as before."""
+    for timeslice_file in timeslice_files:
+        file_time = _timeslice_time(timeslice_file)
+        if file_time is None or file_time >= t0:
+            return True
+    return False
+
 def get_obs_from_timeslices(
     crosswalk_df,
     crosswalk_gage_field,
@@ -1166,7 +1183,17 @@ def get_obs_from_timeslices(
     # - Parallelize this reading for speedup using netCDF4
     # - Generecize the function to read USACE or USGS data
     # - only return gages that are in the model domain (consider mask application)
-        
+
+    # No TimeSlice file at or after t0 (only the look-back pad, or none): no observations
+    # for this run set. Return an empty frame that still has one row per destination ID
+    # (segment / waterbody) and no time columns, so callers' .loc[...] keeps working and
+    # .empty is True.
+    if not _has_timeslices_from_t0(timeslice_files, t0):
+        LOG.info(f'{crosswalk_gage_field}: no TimeSlice files at or after {t0} '
+                 f'({len(timeslice_files)} before it); returning no observations.')
+        dest_ids = crosswalk_df.reset_index()[crosswalk_dest_field].drop_duplicates()
+        return pd.DataFrame(index=pd.Index(dest_ids.values, name=crosswalk_dest_field))
+
     # open TimeSlce files, organize data into dataframes
     with Parallel(n_jobs=cpu_pool) as parallel:
         jobs = []

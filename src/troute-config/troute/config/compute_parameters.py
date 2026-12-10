@@ -89,11 +89,17 @@ class RestartParameters(BaseModel):
     NOTE: The default is 'None' because the start date can be determined from restart files
     such as 'lite_channel_restart_file' or 'wrf_hydro_channel_restart_file'. But if no restart
     file is provided, this parameter is required.
+    When start_datetime is given, it is the simulation's t0, also when a 'lite_channel_restart_file'
+    is used (the time stored in the restart file does not override it).   
     """
     lite_channel_restart_file: Optional[FilePath] = None
     """
     Filepath to a 'lite' channel restart file create by a previous t-route simulation. If a file is specified, then it will be
     given preference over WRF restart files for a simulation restart.
+    If the file name starts with 'channel_restart_' (e.g. 'restart/channel_restart_*' or
+    'restart/channel_restart_202208220000') and start_datetime is given, the file used is
+    'channel_restart_<start_datetime as YYYYmmddHHMM>' in the same folder, e.g. start_datetime
+    2022-08-22 02:00 -> 'restart/channel_restart_202208220200'.
     """
     lite_waterbody_restart_file: Optional[FilePath] = None
     """
@@ -165,6 +171,27 @@ class RestartParameters(BaseModel):
         coerce_datetime
     )
 
+    @validator("lite_channel_restart_file", pre=True)
+    def _channel_restart_file_for_start_datetime(cls, value, values):
+        """
+        Resolve 'channel_restart_*' (any 'channel_restart_<...>' name) to
+        'channel_restart_<start_datetime as YYYYmmddHHMM>' in the same folder.
+        Runs before the file-exists check, so that check applies to the resolved file.
+        """
+        if value is None:
+            return value
+        path = Path(value)
+        if not path.name.startswith("channel_restart_"):
+            return value                                   # any other file name: used as given
+        start_datetime = values.get("start_datetime")
+        if start_datetime is None:
+            if any(ch in path.name for ch in "*?["):
+                raise ValueError(
+                    f"lite_channel_restart_file '{value}' is a pattern; "
+                    "start_datetime is needed to choose the restart file."
+                )
+            return value
+        return path.with_name(f"channel_restart_{start_datetime:%Y%m%d%H%M}")
 
 # TODO: determine how to handle context specific required fields
 class HybridParameters(BaseModel):

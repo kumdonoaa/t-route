@@ -354,7 +354,19 @@ class DAforcing_model():
             lite_restart_file = self._compute_parameters['restart_parameters']['lite_channel_restart_file']
             if lite_restart_file:
 
-                self._q0, self._t0 = _read_lite_restart(lite_restart_file)
+                self._q0, restart_t0 = _read_lite_restart(lite_restart_file)
+                # t0 is the user's start_datetime; the restart file's time is used only
+                # when no start_datetime is given
+                start_datetime = self._compute_parameters['restart_parameters'].get('start_datetime')
+                if start_datetime:
+                    if restart_t0 != start_datetime:
+                        LOG.warning(
+                            f"lite_channel_restart_file {lite_restart_file} is for {restart_t0}, "
+                            f"but start_datetime is {start_datetime}; using start_datetime as t0."
+                        )
+                    self._t0 = start_datetime
+                else:
+                    self._t0 = restart_t0
 
                 if not self._q0.empty:
 

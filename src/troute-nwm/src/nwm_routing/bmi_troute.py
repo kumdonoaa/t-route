@@ -32,7 +32,8 @@ class BmiTroute:
     """Basic Model Interface adapter for t-route NWM routing."""
 
     _INPUT_VAR_NAMES = ("initial_discharge",)
-    _OUTPUT_VAR_NAMES = ("reach_list", "discharge", "k", "x", "discharge_obs")
+    _OUTPUT_VAR_NAMES = ("reach_list", "discharge", "k", "x", "discharge_obs")  
+                        
 
     def initialize(self, config_file=""):
         """
@@ -97,7 +98,7 @@ class BmiTroute:
         self._current_time = self._start_time
         self._end_time = float("inf")
         self._time_step = 900.0 #every 15 minutes
-        self._sorted_indices = None
+        self._sorted_indices = None       
         self._initialized = True
 
     def update(self):
@@ -144,7 +145,7 @@ class BmiTroute:
         elif ekf:
             usgs_df_for_nudge = pd.DataFrame()
             self.discharge_obs = self.data_assimilation.usgs_df.iloc[:, int(self._current_time/300):]
-        import pdb; pdb.set_trace()
+
         #route the model with the network information and correct lateral flows
         run_results = nwm_route(
             self.network.connections,
@@ -196,7 +197,7 @@ class BmiTroute:
         self.subnetwork_list = run_results[1]
         self.run_results = run_results[0]
 
-        import pdb; pdb.set_trace()
+
         #updates the q0 for the next run
         self.network.new_q0(self.run_results)
         self.network.update_waterbody_water_elevation()

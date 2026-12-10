@@ -40,8 +40,8 @@ compute_parameters:
     cpu_pool: 8
     restart_parameters:
         #----------
-        start_datetime: 2022-08-22 01:00:00
-        lite_channel_restart_file   : #restart/RESTART.2020082600_DOMAIN1
+        start_datetime: 2022-08-22 02:00:00
+        lite_channel_restart_file   : restart/channel_restart_*
         lite_waterbody_restart_file : #restart/waterbody_restart_202006011200
     forcing_parameters:
         #----------
@@ -77,11 +77,12 @@ compute_parameters:
                 reservoir_rfc_forecasts_lookback_hours: 28
                 reservoir_rfc_forecasts_offset_hours: 28
         gage_subnetworks:
-            enabled: True
-            n_up: 1
-            k_trib: 1
-            observed_gages_only: False
+            enabled: True   # build gage-anchored subnetworks for the KF (False = skip; data_assimilation.gage_subnetworks = {})
+            n_up: 1         # above each uppermost gage, include upstream segments up to this many junctions (0 = none)
+            k_trib: 1       # ungaged tributaries joining a gage path: include up to this many junctions upstream (0 = only the joining segment)
+            observed_gages_only: False  # True = use only gages with at least one observation in usgs_df; False = all gages in link_gage_df
             output_file: output/gage_subnetworks.csv
+            split_by_outlet: True       # split merged subnetworks so each has one outlet (False = keep branches into the same reservoir together)
 #--------------------------------------------------------------------------------
 output_parameters:
     lite_restart:

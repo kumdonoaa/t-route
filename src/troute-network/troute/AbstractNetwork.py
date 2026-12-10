@@ -716,9 +716,23 @@ class AbstractNetwork(ABC):
         # if lite restart file is provided, the read channel initial states from it
         if from_files:
             if restart_parameters.get("lite_channel_restart_file", None):
-                self._q0, self._t0 = nhd_io.read_lite_restart(
+                self._q0, restart_t0 = nhd_io.read_lite_restart(    
                     restart_parameters['lite_channel_restart_file']
                 )
+                # t0 is the user's start_datetime; the restart file's time is used only
+                # when no start_datetime is given
+                start_datetime = restart_parameters.get("start_datetime")
+                if start_datetime:
+                    if restart_t0 != start_datetime:
+                        LOG.warning(
+                            f"lite_channel_restart_file {restart_parameters['lite_channel_restart_file']} "
+                            f"is for {restart_t0}, but start_datetime is {start_datetime}; "
+                            f"using start_datetime as t0."
+                        )
+                    self._t0 = start_datetime
+                else:
+                    self._t0 = restart_t0
+
                 # older lite restart files have columns qu0, qd0, h0
                 if "h0" in self._q0.columns:
                     self._q0 = pd.DataFrame(
