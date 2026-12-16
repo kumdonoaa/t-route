@@ -1252,6 +1252,14 @@ def get_obs_from_timeslices(
     observation_df_T.index = pd.to_datetime(
         observation_df_T.index, format = "%Y-%m-%d_%H:%M:%S"  # index variable as type datetime
     )
+
+    # No crosswalk gage has data in the TimeSlice files (e.g. an empty crosswalk):
+    # nothing to interpolate. Return the same empty frame as the no-files case above.
+    if observation_df_T.shape[1] == 0:
+        LOG.info(f'{crosswalk_gage_field}: no crosswalk gages found in the TimeSlice files; '
+                 'returning no observations.')
+        dest_ids = crosswalk_df.reset_index()[crosswalk_dest_field].drop_duplicates()
+        return pd.DataFrame(index=pd.Index(dest_ids.values, name=crosswalk_dest_field))    
     
     # specify resampling frequency 
     frequency = str(int(frequency_secs/60))+"min"    

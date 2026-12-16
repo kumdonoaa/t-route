@@ -1856,8 +1856,9 @@ def compute_diffusive_routing(
                 # place-holder for reservoir DA parameters
                 (np.asarray([]), np.asarray([]), np.asarray([]), np.asarray([]), np.asarray([])),
                 (np.asarray([]), np.asarray([]), np.asarray([]), np.asarray([]), np.asarray([])),
-                # place holder for reservoir inflows
-                np.zeros(dat_all[~x,3::3].shape),
+                # place holder for reservoir inflows (t0 ... t0+nts*dt, like the MC kernel)
+                #OLD (inflow after t0 only): np.zeros(dat_all[~x,3::3].shape),
+                np.zeros(dat_all[~x,0::3].shape),
                 # place-holder for rfc DA parameters
                 (np.asarray([]), np.asarray([]), np.asarray([])),
                 # place-holder for nudge values

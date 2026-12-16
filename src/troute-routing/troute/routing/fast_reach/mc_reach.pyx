@@ -582,7 +582,9 @@ cpdef object compute_network_structured(
     cdef float[:,:,::1] flowveldepth = flowveldepth_nd
     cdef float[:,:,::1] courant_coefficient = courant_coefficient_nd
     cdef float[:,:,::1] mc_parameters = mc_parameters_nd
-    cdef np.ndarray[float, ndim=3] upstream_array = np.empty((data_idx.shape[0], nsteps+1, 1), dtype='float32')
+    # inflow to each reservoir (sum of the flows of its upstream segments) at t0 ... t0+nsteps*dt;
+    # rows of channel reaches stay 0
+    cdef np.ndarray[float, ndim=3] upstream_array = np.zeros((data_idx.shape[0], nsteps+1, 1), dtype='float32')
     cdef float reservoir_outflow, reservoir_water_elevation
     cdef int id = 0
 
@@ -595,6 +597,17 @@ cpdef object compute_network_structured(
     cdef bint debug_csv_fvd = False
     debug_flowpath_ids = {}    
     debug_gage_rows = []   # one row per gage per time step (nudging details)
+
+    # Reservoir inflow at t0: the flows at t0 of the upstream segments, i.e. the
+    # initial conditions after the gage replacement above, as the time loop sums
+    # flowveldepth[id, timestep, 0] for the later steps.
+    for i in range(num_reaches):
+        r = &reach_structs[i]
+        if r.type != compute_type.MC_REACH:
+            upstream_flows = 0.0
+            for _i in range(r._num_upstream_ids):
+                upstream_flows += flowveldepth[r._upstream_ids[_i], 0, 0]
+            upstream_array[r.id, 0, 0] = upstream_flows
     
     while timestep < nsteps+1:
         for i in range(num_reaches):
@@ -979,8 +992,9 @@ cpdef object compute_network_structured(
     #Include initial conditions of flow/velocity/depth & mc_paras (mc_paras set to zero or from restart files) at t0, t0+dt, …, t0+nsteps·dt
     output = np.asarray(flowveldepth[:,:,:], dtype='float32')
 
-    #do the same for the upstream_array
-    output_upstream = np.asarray(upstream_array[:,1:,:], dtype='float32')
+    #reservoir inflow at t0, t0+dt, ..., t0+nsteps*dt, like flowveldepth
+    #OLD (values after t0; inflow at t0 excluded): output_upstream = np.asarray(upstream_array[:,1:,:], dtype='float32')
+    output_upstream = np.asarray(upstream_array[:,:,:], dtype='float32')
 
     return (
         np.asarray(data_idx, dtype=np.intp)[fill_index_mask], 

@@ -129,9 +129,11 @@ class BmiTroute:
         t0 = self.network.t0
         dt = self.forcing_parameters.get("dt")
         streamflow_da = self.data_assimilation_parameters.get('streamflow_da', False)
+        nudging = False
+        kalman_filter = False
         if streamflow_da:
             nudging = streamflow_da.get('streamflow_nudging', False)
-            ekf = streamflow_da.get('streamflow_ekf', False)
+            kalman_filter = streamflow_da.get('streamflow_kalman_filter', False)
 
         #force nts to be 1, because we only route one time step at a time in this function
         #makes it easier for the chunking logic of the qlateral dataset.
@@ -142,9 +144,13 @@ class BmiTroute:
         if nudging:
             usgs_df_for_nudge = self.data_assimilation.usgs_df.iloc[:, int(self._current_time/300):]
             self.discharge_obs = None
-        elif ekf:
+        elif kalman_filter:
             usgs_df_for_nudge = pd.DataFrame()
             self.discharge_obs = self.data_assimilation.usgs_df.iloc[:, int(self._current_time/300):]
+        else:
+            usgs_df_for_nudge = pd.DataFrame()
+            self.discharge_obs = None        
+                                                                     
 
         #route the model with the network information and correct lateral flows
         run_results = nwm_route(

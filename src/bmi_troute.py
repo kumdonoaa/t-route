@@ -1,6 +1,7 @@
 """Basic Model Interface implementation for t-route."""
 import yaml
 import numpy as np
+import pandas as pd
 from bmipy import Bmi
 from pathlib import Path
 
@@ -14,15 +15,19 @@ class bmi_troute(Bmi):
         super(bmi_troute, self).__init__()
         self._model = None
         self._values = {}
-        #self._var_units = {}
+        self._name = self._att_map['model_name']
         self._var_loc = "node"
-        self._var_grid_id = 0
-        #self._grids = {}
-        #self._grid_type = {}
-
+        # model time: seconds since the start of the simulation
         self._start_time = 0.0
         self._end_time = np.finfo("d").max
         self._time_units = "s"
+        # grids (see _grid_of): 0 scalar, 1 channel segments, 2 waterbodies,
+        # 3 lateral inflow locations; every other array input is a vector whose
+        # size the caller sets, each on its own grid (ids from 100 on)
+        self._segment_ids = np.zeros(0, dtype=np.int64)
+        self._waterbody_ids = np.zeros(0, dtype=np.int64)
+        self._var_grids = {}
+        self._lateral_inflow_set = False
 
     #----------------------------------------------
     # Required, static attributes of the model
@@ -80,7 +85,10 @@ class bmi_troute(Bmi):
         'reservoir_usgs_gage_observation__volume_flow_rate',
         'reservoir_usace_gage_observation__volume_flow_rate', 
         'rfc_gage_observation__volume_flow_rate', 
-        'lastobs__volume_flow_rate' 
+        'lastobs__volume_flow_rate',
+        # discharge to start the next update from (e.g. a Kalman filter posterior),
+        # on the channel segment grid; NaN = keep t-route's own value. Used once.
+        'channel_exit_water_x-section__initial_volume_flow_rate', 
         ]
 
     #---------------------------------------------
@@ -92,8 +100,30 @@ class bmi_troute(Bmi):
                          'lake_water~incoming__volume_flow_rate',
                          'lake_water~outgoing__volume_flow_rate',
                          'lake_surface__elevation',
-                         #TODO: add 'assimilated_value' as an output?
+                         # segment and waterbody IDs of the output grids, and the
+                         # Muskingum K and X of the last routing step, by segment
+                         'channel_segment__id',
+                         'lake__id',
+                         'channel_water_flow__muskingum_k',
+                         'channel_water_flow__muskingum_x',                         
+                         # length of each segment (static)
+                         'channel__length',
                         ]
+
+    # variables on the channel segment grid (1) and the waterbody grid (2)
+    _channel_vars = ['channel_exit_water_x-section__volume_flow_rate',
+                     'channel_water_flow__speed',
+                     'channel_water__mean_depth',
+                     'channel_segment__id',
+                     'channel__length',
+                     'channel_water_flow__muskingum_k',
+                     'channel_water_flow__muskingum_x',
+                     'channel_exit_water_x-section__initial_volume_flow_rate']
+    _waterbody_vars = ['lake_water~incoming__volume_flow_rate',
+                       'lake_water~outgoing__volume_flow_rate',
+                       'lake_surface__elevation',
+                       'lake__id']
+    _lateral_inflow_vars = ['land_surface_water_source__volume_flow_rate']
 
     #------------------------------------------------------
     # Create a Python dictionary that maps CSDMS Standard
@@ -106,6 +136,12 @@ class bmi_troute(Bmi):
         'lake_water~incoming__volume_flow_rate':['waterbody_cms','m3 s-1'],
         'lake_water~outgoing__volume_flow_rate':['waterbody_cms','m3 s-1'],
         'lake_surface__elevation':['waterbody_m','m'],
+        'channel_segment__id':['segment_id','1'],
+        'lake__id':['waterbody_id','1'],
+        'channel_water_flow__muskingum_k':['muskingum_k','s'],
+        'channel_water_flow__muskingum_x':['muskingum_x','1'],
+        'channel__length':['dx','m'],
+        'channel_exit_water_x-section__initial_volume_flow_rate':['initial_streamflow_cms','m3 s-1'],
         #--------------   Dynamic inputs --------------------------------
         'land_surface_water_source__volume_flow_rate':['streamflow_cms','m3 s-1'],
         'coastal_boundary_depth':['depth_m', 'm'],
@@ -132,12 +168,18 @@ class bmi_troute(Bmi):
     def initialize(self, bmi_cfg_file=None):
         
         # -------------- Read in the BMI configuration -------------------------#
-        bmi_cfg_file = Path(bmi_cfg_file)
-        bmi_parameters = _read_config_file(bmi_cfg_file)
-        flowpath_columns = bmi_parameters.get('flowpath_columns')
-        attributes_columns = bmi_parameters.get('attributes_columns')
-        lakes_columns = bmi_parameters.get('waterbody_columns', [])
-        network_columns = bmi_parameters.get('network_columns', [])
+        bmi_cfg_file = Path(bmi_cfg_file)       
+        raw_bmi_parameters = _read_config_file(bmi_cfg_file)
+        bmi_parameters = raw_bmi_parameters or {}   # a t-route YAML may have no bmi_parameters
+        # Where the network, initial states, lateral inflow and DA observations come
+        # from: the caller's set_value (e.g. ngen; the default with bmi_parameters), or
+        # the files in this configuration (bmi_parameters.from_files: true, the
+        # default without bmi_parameters)
+        from_files = bool(bmi_parameters.get('from_files', raw_bmi_parameters is None))      
+        flowpath_columns = bmi_parameters.get('flowpath_columns') or []
+        attributes_columns = bmi_parameters.get('attributes_columns') or []
+        lakes_columns = bmi_parameters.get('waterbody_columns', []) or []
+        network_columns = bmi_parameters.get('network_columns', []) or []
 
         # ------------- Initialize t-route model ------------------------------#
         self._model = troute_model(bmi_cfg_file)
@@ -188,7 +230,8 @@ class bmi_troute(Bmi):
         self._values['waterbody_connections__lake'] = np.zeros(0)
 
         self._values['land_surface_water_source__volume_flow_rate'] = np.zeros(0)
-        self._values['land_surface_water_source__id'] = np.zeros(0)
+        self._values['land_surface_water_source__id'] = np.zeros(0, dtype=np.int64)
+
         self._values['coastal_boundary_depth'] = np.zeros(0)
 
         self._values['depthArray_coastal'] = np.zeros(0)
@@ -309,23 +352,134 @@ class bmi_troute(Bmi):
         self._values['rfc_timestep'] = np.zeros(0)
         '''
 
+        # Output and channel-grid variables: fixed arrays once the network exists,
+        # updated in place, so get_value_ptr references stay valid
+        for name in self._channel_vars + self._waterbody_vars:
+            self._values[name] = np.zeros(0, dtype=np.int64 if name.endswith('__id') else np.float64)
+        # every declared variable exists, so the getters work for all of them
+        for name in self._input_var_names + self._output_var_names:
+            self._values.setdefault(name, np.zeros(0))
+
+        # simulation length
+        nts = self._model._forcing_parameters.get('nts')
+        if nts:
+            self._end_time = self._start_time + float(nts) * self._model._time_step
+
+        if from_files:
+            self._model.preprocess_static_vars(self._values, from_files=True)
+            self._set_up_grids()
+
+        
     # Currently utilized BMI functions:
     def update(self):
         """Advance model by one time step."""
         
-        self.update_until(self._model._time_step)
+        self.update_until(self.get_current_time() + self.get_time_step())
 
-    def update_until(self, until):
+    def update_until(self, time):
         """Update model until a particular time.
         Parameters
         ----------
-        until : int
-            Time to run model until in seconds.
+        time : float
+            Model time to run until [s since the start], a whole number of time
+            steps after the current time.
         """
-        if self._model._time==0.0:
-            self._model.preprocess_static_vars(self._values) 
-            
-        self._model.run(self._values, until)
+        # build the network on the first update from the caller's values (e.g. ngen),
+        # unless initialize already built it from files
+        if getattr(self._model, '_network', None) is None:
+            self._model.preprocess_static_vars(self._values)
+            self._set_up_grids()
+
+        duration = float(time) - self.get_current_time()
+        n_steps = duration / self.get_time_step()
+        if n_steps < 0.5 or abs(n_steps - round(n_steps)) > 1e-6:
+            raise ValueError(f"update_until({time}): the model can only run whole time steps of "
+                             f"{self.get_time_step()} s from its current time {self.get_current_time()}.")
+
+        # inputs set since the last update
+        if self._lateral_inflow_set:
+            self._model.set_lateral_inflow(self._values['land_surface_water_source__volume_flow_rate'],
+                                           self._values['land_surface_water_source__id'])
+            self._lateral_inflow_set = False
+        self._apply_initial_discharge()
+
+        self._model.run(self._values, round(n_steps) * self.get_time_step())
+        self._update_outputs()
+
+    #------------------------------------------------------------
+    # Grids and output arrays
+    #------------------------------------------------------------
+    def _set_up_grids(self):
+        """Fix the segment and waterbody grids once the network exists, and fill the
+        output variables with the initial states."""
+        network = self._model._network
+        self._segment_ids = np.asarray(network.segment_index, dtype=np.int64)
+        self._waterbody_ids = np.asarray(network.waterbody_dataframe.index, dtype=np.int64)
+        for name in self._channel_vars:
+            if name == 'channel_segment__id':
+                self._values[name] = self._segment_ids.copy()
+            else:
+                self._values[name] = np.full(self._segment_ids.size, np.nan)
+        for name in self._waterbody_vars:
+            if name == 'lake__id':
+                self._values[name] = self._waterbody_ids.copy()
+            else:
+                self._values[name] = np.full(self._waterbody_ids.size, np.nan)
+
+        # static: segment length [m] from the network's parameter table ('dx',
+        # t-route's channel length in meters); NaN for a segment not in the table
+        if 'dx' in network.dataframe.columns:
+            self._values['channel__length'][:] = (
+                network.dataframe['dx'].reindex(self._segment_ids).to_numpy(np.float64))
+
+        self._update_outputs()
+        
+
+    def _update_outputs(self):
+        """Copy the model's state at the current time into the output arrays, in place."""
+        network = self._model._network
+        q0 = network.q0.reindex(self._segment_ids)
+        self._values['channel_exit_water_x-section__volume_flow_rate'][:] = q0['qd0'].to_numpy(np.float64)
+        for name, column in (('channel_water_flow__speed', 'vel0'),
+                             ('channel_water__mean_depth', 'depth0'),
+                             ('channel_water_flow__muskingum_x', 'x0'),
+                             ('channel_water_flow__muskingum_k', 'k0')):
+            if column in q0.columns:
+                self._values[name][:] = q0[column].to_numpy(np.float64)
+        last = getattr(self._model, '_last_output', None)
+        if last is not None:
+            for name in ('lake_water~incoming__volume_flow_rate',
+                         'lake_water~outgoing__volume_flow_rate',
+                         'lake_surface__elevation'):
+                self._values[name][:] = pd.Series(last[name]).reindex(self._waterbody_ids).to_numpy(np.float64)
+
+    def _apply_initial_discharge(self):
+        """Use the finite values of the initial discharge input as qd0 of those
+        segments for this update, then reset the input to NaN."""
+        name = 'channel_exit_water_x-section__initial_volume_flow_rate'
+        initial = self._values[name]
+        given = np.isfinite(initial)
+        if given.any():
+            network = self._model._network
+            ids = self._segment_ids[given]
+            missing = pd.Index(ids).difference(network._q0.index)
+            if len(missing) > 0:
+                raise ValueError(f"{name}: {len(missing)} segment(s) have no initial state, "
+                                 f"e.g. {list(missing[:5])}.")
+            network._q0.loc[ids, 'qd0'] = initial[given]
+        initial[:] = np.nan
+
+    def _grid_of(self, var_name):
+        if var_name in self._channel_vars:
+            return 1
+        if var_name in self._waterbody_vars:
+            return 2
+        if var_name in self._lateral_inflow_vars:
+            return 3
+        if var_name not in self._values:
+            raise KeyError(f"no variable {var_name!r}")
+        # any other array: its own vector grid, numbered in the order first asked
+        return self._var_grids.setdefault(var_name, 100 + len(self._var_grids))
 
     def set_value(self, var_name, src):
         """
@@ -338,24 +492,34 @@ class bmi_troute(Bmi):
         src : array_like
             Array of new values.
         """
-        #val = self.get_value_ptr(var_name)
-        #val[:] = src.reshape(val.shape)
-        
-        self._values[var_name] = src
+        src = np.asarray(src)
+        current = self._values.get(var_name)
+        if current is not None and current.size == src.size and current.size > 0:
+            current.flat[:] = src.ravel()           # copy into the model's array
+        else:
+            # a variable whose size the caller sets (e.g. ngen's static arrays):
+            # the model keeps its own flat copy
+            if var_name in self._channel_vars + self._waterbody_vars:
+                raise ValueError(f"{var_name} has {current.size} values on its grid; got {src.size}.")
+            self._values[var_name] = np.array(src, copy=True).ravel()
+        if var_name in ('land_surface_water_source__volume_flow_rate', 'land_surface_water_source__id'):
+            self._lateral_inflow_set = True
 
-    def get_value(self, var_name):
+    def get_value(self, var_name, dest):
         """Copy of values.
         Parameters
         ----------
         var_name : str
             Name of variable as CSDMS Standard Name.
+        dest : ndarray
+            A 1-D numpy array of the variable's size, into which to place the values.
         Returns
         -------
-        output_df : pd.DataFrame
-            Copy of values.
+        ndarray
+            dest, with the values (flattened, row by row).        
         """
-        output_df = self.get_value_ptr(var_name)
-        return output_df
+        dest[:] = self.get_value_ptr(var_name).ravel()
+        return dest
 
     def get_value_ptr(self, var_name):
         """Reference to values.
@@ -379,10 +543,12 @@ class bmi_troute(Bmi):
         return self._end_time
 
     def get_current_time(self):
-        return self._model._time
+        """Current model time [s since the start]."""
+        return float(self._model._time)
 
     def get_time_step(self):
-        return self._model._time_step
+        """Time step [s]."""
+        return float(self._model._time_step)
 
     def get_time_units(self):
         return self._time_units
@@ -391,19 +557,6 @@ class bmi_troute(Bmi):
         """Finalize model."""
 
         self._model = None
-
-    # BMI functions that are not being used yet...
-    def update_frac(self, time_frac):
-        """Update model by a fraction of a time step.
-        Parameters
-        ----------
-        time_frac : float
-            Fraction fo a time step.
-        """
-        time_step = self.get_time_step()
-        self._model.time_step = time_frac * time_step
-        self.update()
-        self._model.time_step = time_step
 
     def get_var_type(self, var_name):
         """Data type of variable.
@@ -429,7 +582,7 @@ class bmi_troute(Bmi):
         str
             Variable units.
         """
-        return self._var_units[var_name]
+        return self._var_units_map.get(var_name, "")
 
     def get_var_nbytes(self, var_name):
         """Get units of variable.
@@ -448,7 +601,7 @@ class bmi_troute(Bmi):
         return np.dtype(self.get_var_type(name)).itemsize
 
     def get_var_location(self, name):
-        return self._var_loc[name]
+        return self._var_loc
 
     def get_var_grid(self, var_name):
         """Grid id for a variable.
@@ -461,9 +614,7 @@ class bmi_troute(Bmi):
         int
             Grid id.
         """
-        for grid_id, var_name_list in self._grids.items():
-            if var_name in var_name_list:
-                return grid_id
+        return self._grid_of(var_name)
 
     def get_grid_rank(self, grid_id):
         """Rank of grid.
@@ -476,7 +627,7 @@ class bmi_troute(Bmi):
         int
             Rank of grid.
         """
-        return len(self._model.shape)
+        return 0 if self.get_grid_type(grid_id) == 'scalar' else 1
 
     def get_grid_size(self, grid_id):
         """Size of grid.
@@ -489,7 +640,16 @@ class bmi_troute(Bmi):
         int
             Size of grid.
         """
-        return int(np.prod(self._model.shape))
+        if grid_id == 0:
+            return 1
+        if grid_id == 1:
+            return int(self._segment_ids.size)
+        if grid_id == 2:
+            return int(self._waterbody_ids.size)
+        if grid_id == 3:
+            return int(self._values['land_surface_water_source__volume_flow_rate'].size)
+        name = {g: n for n, g in self._var_grids.items()}[grid_id]
+        return int(self._values[name].size)
 
     def get_value_at_indices(self, var_name, dest, indices):
         """Get values at particular indices.
@@ -506,7 +666,7 @@ class bmi_troute(Bmi):
         array_like
             Values at indices.
         """
-        dest[:] = self.get_value_ptr(var_name).take(indices)
+        dest[:] = self.get_value_ptr(var_name).ravel()[np.asarray(indices)]
         return dest
 
     def set_value_at_indices(self, name, inds, src):
@@ -521,7 +681,10 @@ class bmi_troute(Bmi):
             Array of indices.
         """
         val = self.get_value_ptr(name)
-        val.flat[inds] = src
+        val.flat[np.asarray(inds)] = np.asarray(src).ravel()
+        if name in ('land_surface_water_source__volume_flow_rate', 'land_surface_water_source__id'):
+            self._lateral_inflow_set = True
+
 
     def get_component_name(self):
         """Name of the component."""
@@ -545,23 +708,20 @@ class bmi_troute(Bmi):
 
     def get_grid_shape(self, grid_id, shape):
         """Number of rows and columns of uniform rectilinear grid."""
-        var_name = self._grids[grid_id][0]
-        shape[:] = self.get_value_ptr(var_name).shape
+        shape[:] = (self.get_grid_size(grid_id),)
         return shape
 
     def get_grid_spacing(self, grid_id, spacing):
         """Spacing of rows and columns of uniform rectilinear grid."""
-        spacing[:] = self._model.spacing
-        return spacing
+        raise NotImplementedError("get_grid_spacing: t-route grids are not uniform rectilinear")
 
     def get_grid_origin(self, grid_id, origin):
         """Origin of uniform rectilinear grid."""
-        origin[:] = self._model.origin
-        return origin
+        raise NotImplementedError("get_grid_origin: t-route grids are not uniform rectilinear")
 
     def get_grid_type(self, grid_id):
         """Type of grid."""
-        return self._grid_type[grid_id]
+        return 'scalar' if grid_id == 0 else 'vector'
 
     def get_grid_edge_count(self, grid):
         raise NotImplementedError("get_grid_edge_count")

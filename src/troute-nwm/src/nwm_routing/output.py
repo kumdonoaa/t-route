@@ -237,13 +237,14 @@ def nwm_output_generator(
                 [range(int(nts) + 1), ["i"]]
             ).to_flat_index()
             
-            # inflow (r[6]) (=upstream flows) starts at t0+dt: prepend a NaN column for t0
+            # inflow (r[6]) (=upstream flows) at t0 ... t0+nts*dt, like flowveldepth
+            #OLD (inflow from t0+dt; NaN prepended for t0):
+            #[pd.DataFrame(np.hstack([np.full((r[6].shape[0], 1), np.nan, dtype=r[6].dtype), r[6]]),
+            #            index=r[0], columns=i_columns) for r in results],
             wbdy = pd.concat(
-                #[pd.DataFrame(r[6], index=r[0], columns=i_columns) for r in results],
-                [pd.DataFrame(np.hstack([np.full((r[6].shape[0], 1), np.nan, dtype=r[6].dtype), r[6]]),
-                            index=r[0], columns=i_columns) for r in results],
-                copy=False,
-            )
+                [pd.DataFrame(r[6], index=r[0], columns=i_columns) for r in results],
+                 copy=False,
+             )
 
             wbdy_id_list = waterbodies_df.index.values.tolist()
             flow_df = flowveldepth.loc[wbdy_id_list]

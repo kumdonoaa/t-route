@@ -60,9 +60,9 @@ compute_parameters:
         LakeOntario_outflow  :  #domain/cleaned_lakeOntario.csv
         streamflow_da:
             #----------
-            streamflow_nudging: True
+            streamflow_nudging: False
             diffusive_streamflow_nudging: False
-            streamflow_kalman_filter:  False
+            streamflow_kalman_filter:  True
             gage_crosswalk_source: flowpath_attributes   # or: network (original t-route behaviour)
         reservoir_da:
             #----------

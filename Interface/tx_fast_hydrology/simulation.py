@@ -105,12 +105,12 @@ class AsyncSimulation(Simulation):
         except RuntimeError:
             loop_running = False
         if loop_running:
-            await self._main(only_one_time_step=only_one_time_step)
+            await self._main()
         else:
-            asyncio.run(self._main(only_one_time_step=only_one_time_step))
+            asyncio.run(self._main())
         return self.outputs
 
-    async def _main(self, only_one_time_step=False):
+    async def _main(self):
         indegree = {model.name : len(model.sources) for model 
                     in self.model_collection.models.values()}
         self._indegree = indegree
@@ -120,7 +120,7 @@ class AsyncSimulation(Simulation):
                     model = self.models[name]
                     inputs = self.inputs[name]
                     taskgroup.create_task(self._simulate(taskgroup, model, inputs,
-                                                        name, only_one_time_step))
+                                                        name))
 
     async def _simulate(self, taskgroup, model, inputs, name):
         logger.debug(f'Started job for sub-watershed {name}')
@@ -128,12 +128,12 @@ class AsyncSimulation(Simulation):
         outputs = {}
         outputs[start_time] = model.o_t_next
         kwargs = {'simulation_start_only': True} if self.coupled_to_troute else {}        
-        import pdb; pdb.set_trace()
+
         for state in model.simulate_iter(inputs, **kwargs):
             current_time = state.datetime
             o_t_next = state.o_t_next
             outputs[current_time] = o_t_next
-        import pdb; pdb.set_trace()
+
         outputs = pd.DataFrame.from_dict(outputs, orient='index')
         outputs.index = pd.to_datetime(outputs.index, utc=True)
         outputs.columns = inputs.columns
@@ -148,7 +148,7 @@ class AsyncSimulation(Simulation):
         
         taskgroup.create_task(self._accumulate(taskgroup, outputs, name))
 
-    async def _accumulate(self, taskgroup, outputs, name, only_one_time_step=False):
+    async def _accumulate(self, taskgroup, outputs, name):
         indegree = self._indegree
         startnode = name
         upstream_model = self.models[startnode]
@@ -176,10 +176,8 @@ class AsyncSimulation(Simulation):
                 indegree[endnode] -= 1
                 if (indegree[endnode] == 0):
                     taskgroup.create_task(self._simulate(taskgroup, downstream_model,
-                                                        inputs, endnode,
-                                                        only_one_time_step))
+                                                        inputs, endnode))
         logger.debug(f'Finished job for sub-watershed {name}')
-
 
 class CheckPoint(BaseCallback):
     def __init__(self, model, checkpoint_time=None, timedelta=None):

@@ -91,12 +91,10 @@ class StreamflowDA(AbstractDA):
         kalman_filter = False
         if streamflow_da_parameters:
             nudging = streamflow_da_parameters.get('streamflow_nudging', False)
-            kalman_filter = streamflow_da_parameters.get(' streamflow_kalman_filter', False)
-
+            kalman_filter = streamflow_da_parameters.get('streamflow_kalman_filter', False)
             da_parameter_dict["diffusive_streamflow_nudging"] = streamflow_da_parameters.get("diffusive_streamflow_nudging", False)
 
         self._da_parameter_dict = da_parameter_dict
-
         self._last_obs_df = pd.DataFrame()
         self._usgs_df = pd.DataFrame()
         self._canada_df = pd.DataFrame()

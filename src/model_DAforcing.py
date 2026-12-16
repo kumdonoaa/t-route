@@ -75,7 +75,7 @@ class DAforcing_model():
             # Read DA files:
             #############################
             nudging = data_assimilation_parameters.get('streamflow_da', {}).get('streamflow_nudging', False)
-            ekf = data_assimilation_parameters.get('streamflow_da', {}).get('streamflow_ekf', False)
+            kalman_filter = data_assimilation_parameters.get('streamflow_da', {}).get('streamflow_kalman_filter', False)
 
             usgs_persistence = data_assimilation_parameters.get('reservoir_da', {}).get('reservoir_persistence_da', {}).get('reservoir_persistence_usgs', False)
             usace_persistence = data_assimilation_parameters.get('reservoir_da', {}).get('reservoir_persistence_da', {}).get('reservoir_persistence_usace', False)
@@ -105,9 +105,9 @@ class DAforcing_model():
             self._lastobs_df = pd.DataFrame()
 
             # USGS Observations
-            if nudging or ekf or usgs_persistence:
+            if nudging or kalman_filter or usgs_persistence:
                 usgs_timeslice_path = str(data_assimilation_parameters.get('usgs_timeslices_folder'))
-                if nudging or ekf:
+                if nudging or kalman_filter:
                     self._usgs_df = _read_timeslice_files(usgs_timeslice_path,
                                                           timeslice_dates,
                                                           qc_threshold,

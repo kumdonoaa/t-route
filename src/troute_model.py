@@ -73,8 +73,25 @@ class troute_model():
             }
         
         self._subnetwork_list = [None, None, None]
+
+        # Lateral inflow table (segments x forcing intervals) and the model time of its
+        # first column. Set by preprocess_static_vars(from_files=True) for the whole
+        # simulation, or by set_lateral_inflow() from the BMI input. With
+        # _qlat_hold_last, the last column is held after the table ends (a BMI input
+        # keeps its value until it is set again).
+        self._qlat_table = None
+        self._qlat_t0 = None
+        self._qlat_hold_last = True
+
+        # Output at the end of the last update (see _retrieve_last_output)
+        self._last_output = None
+
+        # Off-network upstream segments taken out of the routed network
+        # (see _remove_offnetwork_upstreams)
+        self._offnetwork_upstreams = []
+
     
-    def preprocess_static_vars(self, values: dict):
+    def preprocess_static_vars(self, values: dict, from_files=False):
         """
         Create the static data structures for the network and data assimilation
         objects. Empty dataframes contining only IDs will be created, as well
@@ -82,11 +99,28 @@ class troute_model():
         ----------
         values: dict
             The static and dynamic values for the model.
+        from_files: bool
+            False (default, e.g. ngen): initial states, lateral inflow and DA
+            observations come through `values`.
+            True: they are read from the files in the configuration, as
+            nwm_routing.BmiTroute does: initial states from the restart files,
+            and the lateral inflow and DA observations for the whole simulation
+            (one forcing set). The lateral inflow is put in `values` once, so
+            run() takes each update's columns from it by time.
         Returns
         -------
         """
         if self.showtiming:
             network_start_time = time.time()
+
+        if from_files:
+            # One forcing set and one DA set for the whole simulation (nts steps).
+            # build_forcing_sets splits the forcing files into sets of max_loop_size
+            # files, and first replaces qts_subdivisions with the forcing files'
+            # interval / dt, so the number of files is not known here: no limit, and
+            # check after reading that there is one set.
+            self._forcing_parameters['max_loop_size'] = np.iinfo(np.int32).max
+
 
         self._network = tr.HYFeaturesNetwork(
             self._supernetwork_parameters,
@@ -98,37 +132,66 @@ class troute_model():
             hybrid_parameters=self._hybrid_parameters,
             preprocessing_parameters=self._preprocessing_parameters,
             output_parameters=self._output_parameters,
-            from_files=False, value_dict=values,
+            from_files=from_files, value_dict=values,
             bmi_parameters=self._bmi_parameters,)
 
-        if (len(self._network._nexus_latlon) > 0):
-            values['diffusive_tw_ids'] = self._network._nexus_latlon.id.values
-            values['diffusive_tw_latitude'] = self._network._nexus_latlon.lat.values
-            values['diffusive_tw_longitude'] = self._network._nexus_latlon.lon.values
+        # lat/lon of the diffusive domains' tailwaters. AbstractNetwork adds the lat/lon
+        # columns (filter_diffusive_nexus_pts) only when there are diffusive domains;
+        # otherwise _nexus_latlon is the hydrofabric's nexus layer as read, with no
+        # lat/lon, and there are no tailwaters to report.
+        nexus_latlon = self._network._nexus_latlon
+        if (len(nexus_latlon) > 0) and {'id', 'lat', 'lon'}.issubset(nexus_latlon.columns):
+            values['diffusive_tw_ids'] = nexus_latlon.id.values
+            values['diffusive_tw_latitude'] = nexus_latlon.lat.values
+            values['diffusive_tw_longitude'] = nexus_latlon.lon.values
         else:
             values['diffusive_tw_ids'] = np.empty(0,dtype=np.int32)
             values['diffusive_tw_latitude'] = np.empty(0,dtype=np.float64)
             values['diffusive_tw_longitude'] = np.empty(0,dtype=np.float64)        
 
-        # Create data assimilation object with IDs but no dynamic variables yet.
-        # Dynamic variables will be assigned during 'run' function. 
-        self._data_assimilation = tr.DataAssimilation(
-            self._network,
-            self._data_assimilation_parameters,
-            self._run_parameters,
-            self._waterbody_parameters,
-            from_files=False,
-            value_dict=values,
-        )
+        if from_files:
+            # Lateral inflow and DA observations from the files in the configuration,
+            # read as nwm_routing.BmiTroute does (t-route's own readers).
+            run_sets = self._network.build_forcing_sets()
+            if len(run_sets) != 1:
+                raise ValueError(f"Expected one forcing set for the whole simulation, got {len(run_sets)}.")
+            # forcing_parameters is the network's own dict, so qts_subdivisions here and
+            # in run() is now the value build_forcing_sets set from the forcing files
+            da_sets = tr.hnu.build_da_sets(
+                self._data_assimilation_parameters, run_sets, self._network.t0)
+            self._network.assemble_forcings(run_sets[0])
+            # the whole simulation's lateral inflow, kept in the model (not a BMI
+            # variable: a BMI variable holds values at the current time only)
+            self._qlat_table = self._network._qlateral
+            self._qlat_t0 = self._network.t0
+            self._qlat_hold_last = False
 
-        if len(values['upstream_id'])>0:
-            for key in values['upstream_id']:
-                del self._network._connections[key]
-                del self._network._reverse_network[key]
-                for tw in self._network._independent_networks.keys():
-                    del self._network._independent_networks[tw][key]
-                    for rli, _ in enumerate(self._network._reaches_by_tw[tw]):
-                        self._network._reaches_by_tw[tw][rli].remove(key)
+            self._data_assimilation = tr.DataAssimilation(
+                self._network,
+                self._data_assimilation_parameters,
+                self._run_parameters,
+                self._waterbody_parameters,
+                from_files=True,
+                value_dict=None,
+                da_run=da_sets[0],
+            )
+        else:
+            # Create data assimilation object with IDs but no dynamic variables yet.
+            # Dynamic variables will be assigned during 'run' function. 
+            self._data_assimilation = tr.DataAssimilation(
+                self._network,
+                self._data_assimilation_parameters,
+                self._run_parameters,
+                self._waterbody_parameters,
+                from_files=False,
+                value_dict=values,
+           )        
+
+        # Off-network upstream segments known now (e.g. set by ngen before the first
+        # update) are taken out of the routed network here; IDs set later are taken
+        # out in run(), before the update that first uses them.
+        self._offnetwork_upstreams = []
+        self._remove_offnetwork_upstreams(values['upstream_id'])
 
         if self.showtiming:
             network_end_time = time.time()
@@ -153,27 +216,15 @@ class troute_model():
         # Forcing values:
         if self.showtiming:
             forcing_start_time = time.time()
-
-        qlats_df = pd.DataFrame(values['land_surface_water_source__volume_flow_rate'],
-                                index=values['land_surface_water_source__id'])
-        qlats_df = qlats_df[qlats_df.index.isin(self._network.segment_index)]
-        
-        all_df = pd.DataFrame( np.zeros( (len(self._network.segment_index), len(qlats_df.columns)) ), index=self._network.segment_index,
-            columns=qlats_df.columns )
-        all_df.loc[ qlats_df.index ] = qlats_df
-        qlats_df = all_df.sort_index()
-        
-        if not self._network.segment_index.empty:
-            qlats_df = qlats_df[qlats_df.index.isin(self._network.segment_index)]
-        
-        self._network._qlateral = qlats_df
-
-        #self._network._coastal_boundary_depth_df = pd.DataFrame(values['coastal_boundary_depth'])
+        # Lateral inflow: the table set by preprocess_static_vars(from_files=True) or
+        # set_lateral_inflow(); none set means no lateral inflow
+        if self._qlat_table is None:
+            self.set_lateral_inflow(np.zeros(0), np.zeros(0, dtype=np.int64))
+        self._network._qlateral = self._qlat_table
 
         depthArray_coastal = values['depthArray_coastal']
 
         if (len(depthArray_coastal)>0):
-
             self._depthArray_coastal = depthArray_coastal
             self._timeArray_coastal = values['timeArray_coastal']
             self._nTimes_coastal = values['nTimes_coastal']
@@ -201,10 +252,10 @@ class troute_model():
 
             self._network._coastal_boundary_depth_df = df_withTimes_coastal
 
-        if len(values['upstream_id'])>0:
-            flowveldepth_interorder = {values['upstream_id'][0]:{"results": values['upstream_fvd']}}
-        else:
-            flowveldepth_interorder = {}
+        # Off-network upstream segments (see _remove_offnetwork_upstreams): take any
+        # new ones out of the routed network now. Their flows for this update
+        # (upstream_fvd) are split per segment below, once nts is known.
+        self._remove_offnetwork_upstreams(values['upstream_id'])
 
         if self.showtiming:
             forcing_end_time = time.time()
@@ -223,73 +274,102 @@ class troute_model():
 
         # Adjust number of steps based on user input
         nts = int(until/self._time_step)
+        if nts < 1:
+            raise ValueError(f"until ({until} s) is shorter than one time step ({self._time_step} s).")
+
+        # Flows of the off-network upstream segments for this update, as nwm_route
+        # takes them: {segment ID: {"results": flat [q, v, d, q, v, d, ...]}}
+        flowveldepth_interorder = _offnetwork_upstream_results(
+            values['upstream_id'], values['upstream_fvd'], nts)
+
+        # Lateral inflow for exactly the nts steps from the current t0: one column per
+        # routing step, taken from the forcing column (qts_subdivisions steps each)
+        # that holds that step, and routed with qts_subdivisions = 1. This keeps the
+        # forcing aligned also when t0 is not at the start of a forcing column.
+        qlats_step = _qlateral_for_steps(
+            self._network._qlateral, self._qlat_t0, self._network.t0,
+            self._time_step, nts, self._forcing_parameters.get('qts_subdivisions', 12), #FIXME
+            hold_last=self._qlat_hold_last)        
 
         # Run routing
         (
-            self._run_results, 
+            self._run_results,
             self._subnetwork_list
-        ) = tr.nwm_route(self._network.connections, 
-                         self._network.reverse_network, 
-                         self._network.waterbody_connections, 
-                         self._network._reaches_by_tw,
-                         self._compute_parameters.get('parallel_compute_method','serial'), 
-                         self._compute_parameters.get('compute_kernel'),
-                         self._compute_parameters.get('subnetwork_target_size'),
-                         self._compute_parameters.get('cpu_pool'),
-                         self._network.t0,
-                         self._time_step,
-                         nts,
-                         self._forcing_parameters.get('qts_subdivisions', 12), #FIXME
-                         self._network.independent_networks, 
-                         self._network.dataframe,
-                         self._network.q0,
-                         self._network._qlateral,
-                         self._data_assimilation.usgs_df,
-                         self._data_assimilation.lastobs_df,
-                         self._data_assimilation.reservoir_usgs_df,
-                         self._data_assimilation.reservoir_usgs_param_df,
-                         self._data_assimilation.reservoir_usace_df,
-                         self._data_assimilation.reservoir_usace_param_df,
-                         self._data_assimilation.reservoir_rfc_df,
-                         self._data_assimilation.reservoir_rfc_param_df,
-                         self._data_assimilation.assimilation_parameters,
-                         self._compute_parameters.get('assume_short_ts', False),
-                         self._compute_parameters.get('return_courant', False),
-                         self._network._waterbody_df,
-                         self._waterbody_parameters,
-                         self._network._waterbody_types_df,
-                         self._network.waterbody_type_specified,
-                         self._network.diffusive_network_data,
-                         self._network.topobathy_df,
-                         self._network.refactored_diffusive_domain,
-                         self._network.refactored_reaches,
-                         self._subnetwork_list,
-                         self._network.coastal_boundary_depth_df,
-                         self._network.unrefactored_topobathy_df,
-                         flowveldepth_interorder,
-                         from_files=False,
-                         )
+        ) = tr.nwm_route(
+            self._network.connections,
+            self._network.reverse_network,
+            self._network.waterbody_connections,
+            self._network._reaches_by_tw,
+            self._compute_parameters.get('parallel_compute_method', 'serial'),
+            self._compute_parameters.get('compute_kernel'),
+            self._compute_parameters.get('subnetwork_target_size'),
+            self._compute_parameters.get('cpu_pool'),
+            self._network.t0,
+            self._time_step,
+            nts,
+            1,                                           # qts_subdivisions: qlats_step has one column per step
+            self._network.independent_networks,
+            self._network.dataframe,
+            self._network.q0,
+            qlats_step,                                  # qlats
+            self._data_assimilation.usgs_df,             # trimmed to t0 above
+            self._data_assimilation.lastobs_df,
+            self._data_assimilation.reservoir_usgs_df,
+            self._data_assimilation.reservoir_usgs_param_df,
+            self._data_assimilation.reservoir_usace_df,
+            self._data_assimilation.reservoir_usace_param_df,
+            self._data_assimilation.reservoir_rfc_df,
+            self._data_assimilation.reservoir_rfc_param_df,
+            self._data_assimilation.great_lakes_df,
+            self._data_assimilation.great_lakes_param_df,
+            self._network.great_lakes_climatology_df,
+            self._data_assimilation.assimilation_parameters,
+            self._compute_parameters.get('assume_short_ts', False),
+            self._compute_parameters.get('return_courant', False),
+            self._network._waterbody_df,
+            self._data_assimilation_parameters,
+            self._network._waterbody_types_df,
+            self._network.waterbody_type_specified,
+            self._network.diffusive_network_data,
+            self._network.topobathy_df,
+            self._network.refactored_diffusive_domain,
+            self._network.refactored_reaches,
+            self._subnetwork_list,
+            self._network.coastal_boundary_depth_df,
+            self._network.unrefactored_topobathy_df,
+            # optional arguments: by keyword, since firstRun and logFileName come before them
+            flowveldepth_interorder=flowveldepth_interorder,
+            from_files=False,
+            giuh_node=self._compute_parameters.get('giuh_node', False),
+        )
         
         # update initial conditions with results output
         self._network.new_q0(self._run_results)
-        '''
+
+
         # update offnetwork_upstream initial conditions
+        # new_q0 builds q0 from the routed segments only: the kernel leaves the rows it
+        # copied from upstream_fvd out of its results. Without a row in q0, an
+        # off-network upstream segment would start the next update with no state
+        # (NaN), which matters when the next upstream_fvd has no t0 values. So its
+        # state at the end of this update is taken from the last time level of the
+        # flows it was given: q, v, d of the last step. It is not routed here, so it
+        # has no Muskingum parameters (x0, k0 = 0).
         if flowveldepth_interorder:
+            upstream_q0 = pd.DataFrame(
+                 [
+                    np.r_[np.asarray(vals['results'], dtype=np.float64)[-3:], 0.0, 0.0]
+                    for vals in flowveldepth_interorder.values()
+                ],
+                index=pd.Index(list(flowveldepth_interorder), dtype=np.int64),
+                columns=["qd0", "vel0", "depth0", "x0", "k0"],
+            )
             self._network._q0 = pd.concat(
-                [
-                    self._network.q0,
-                    pd.concat(
-                        [
-                            pd.DataFrame(
-                                vals['results'][[-3, -3, -1]].reshape(1,3), index=[seg_id], columns=["qu0", "qd0", "h0"]
-                            ) 
-                            for seg_id, vals in flowveldepth_interorder.items()
-                        ],
-                        copy=False,
-                    )
-                ]
-            ).sort_index()
-        '''
+                [self._network.q0.drop(upstream_q0.index, errors="ignore"),
+                 upstream_q0.reindex(columns=self._network.q0.columns)],
+                copy=False,
+             ).sort_index()
+
         self._network.update_waterbody_water_elevation()               
 
         # update t0
@@ -320,23 +400,27 @@ class troute_model():
         values['lastobs_df'] = lastobs_df.values.flatten()
         values['lastobs_df_index'] = lastobs_df.index
 
-        nudge = np.concatenate([r[8] for r in self._run_results])[:,1:]
+        nudge = np.concatenate([r[8] for r in self._run_results])[:,-nts:] #[:, -nts:] keeps the last nts columns, so one value per routing step.
         usgs_positions_id = np.concatenate([r[3][0] for r in self._run_results]).astype(int)
         self._nudge = pd.DataFrame(data=nudge, index=usgs_positions_id)
         values['nudging'] = self._nudge.values.flatten()
         values['nudging_ids'] = self._nudge.index
-
-        # Get output from final timestep
-        (values['channel_exit_water_x-section__volume_flow_rate'], 
-         values['channel_water_flow__speed'], 
-         values['channel_water__mean_depth'], 
-         values['lake_water~incoming__volume_flow_rate'], 
-         values['lake_water~outgoing__volume_flow_rate'], 
-         values['lake_surface__elevation'],
-        ) = _retrieve_last_output(
+        
+        # Get output from final timestep. Kept in the model: the BMI copies it into its
+        # output variables (fixed arrays on its grids).
+        (q_channel, v_channel, d_channel, i_lake, q_lake, d_lake) = _retrieve_last_output(
             self._run_results, 
             nts, 
             self._network._waterbody_df,)
+
+        self._last_output = {
+            'channel_exit_water_x-section__volume_flow_rate': q_channel,
+            'channel_water_flow__speed': v_channel,
+            'channel_water__mean_depth': d_channel,
+            'lake_water~incoming__volume_flow_rate': i_lake,
+            'lake_water~outgoing__volume_flow_rate': q_lake,
+            'lake_surface__elevation': d_lake,
+        }
         
         # update model time
         self._time += self._time_step * nts
@@ -344,6 +428,95 @@ class troute_model():
         if self.showtiming:
             output_end_time = time.time()
             self.task_times['output_time'] += output_end_time - run_end_time
+
+    def _remove_offnetwork_upstreams(self, upstream_ids):
+        """
+        Take off-network upstream segments out of the network that this model routes.
+
+        An off-network upstream segment is the outlet of another model's domain that
+        drains into this one, e.g. a second t-route instance that routes the area
+        above. The segment is in this domain's hydrofabric, so it would be routed
+        here too; instead its flow, velocity and depth come from the other model
+        each update (BMI input upstream_fvd, see _offnetwork_upstream_results), and
+        the kernel uses them as the inflow of the segment it drains into.
+
+        To keep the segment from being routed here, it is removed from
+          - connections        its downstream link
+          - reverse_network    its own list of upstream segments
+          - independent_networks[tw]  the reverse network of its tailwater network
+          - reaches_by_tw[tw]  the reach it is in (a reach left empty is dropped)
+        It stays in the downstream segment's reverse_network list, in the parameter
+        table (dataframe) and in q0: compute adds it back to that sub-network as a
+        row the kernel fills from the given flows (offnetwork_upstreams in
+        compute.py), and needs its parameters and initial state for that.
+
+        upstream_ids  segment IDs. IDs already taken out are skipped, so this can be
+                      called before every update with the same IDs.
+        """
+        network = self._network
+        for key in np.asarray(upstream_ids).astype(np.int64).tolist():
+            if key in self._offnetwork_upstreams:
+                continue                                    # already taken out
+
+            # It must be a segment of this network.
+            if key not in network._connections:
+                raise ValueError(f"upstream_id {key} is not a segment of this network.")
+
+            # It must be where the other domain enters, i.e. have no upstream
+            # segments of its own here: anything above it would otherwise drain into
+            # a segment that is not routed, and its water would be lost.
+            local_upstreams = list(network._reverse_network.get(key, []))
+            if local_upstreams:
+                raise ValueError(
+                    f"upstream_id {key} has upstream segments in this network "
+                    f"{local_upstreams[:5]}: an off-network upstream must be where "
+                    f"another domain enters (a headwater here).")
+
+            # Downstream and upstream links of the segment itself.
+            del network._connections[key]
+            network._reverse_network.pop(key, None)
+
+            # Its entry in the tailwater network(s) and the reaches that hold it. Only
+            # the tailwater networks that contain it are changed (the old code deleted
+            # it from every one and failed with KeyError / ValueError where it was not).
+            for tw in list(network._independent_networks.keys()):
+                network._independent_networks[tw].pop(key, None)
+                reaches = network._reaches_by_tw.get(tw, [])
+                for reach in reaches:
+                    if key in reach:
+                        reach.remove(key)
+                network._reaches_by_tw[tw] = [reach for reach in reaches if len(reach) > 0]
+
+            self._offnetwork_upstreams.append(key)
+
+
+    def set_lateral_inflow(self, flows, ids):
+        """
+        Lateral inflow from the BMI input, starting at the current model time.
+
+        flows  1-D: one value per id, for the forcing interval from now; or the
+               values of several consecutive intervals, id by id (row by row):
+               len(flows) = len(ids) * n_intervals
+        ids    location IDs; those that are not segments are ignored, and segments
+               without a value get 0
+        After the last interval the last values are held, as a BMI input keeps its
+        value until it is set again.
+        """
+        ids = np.asarray(ids).astype(np.int64)
+        flows = np.asarray(flows, dtype=np.float64).ravel()
+        n_intervals = flows.size // len(ids) if len(ids) > 0 else 1
+        if len(ids) > 0 and flows.size != len(ids) * n_intervals:
+            raise ValueError(f"land_surface_water_source__volume_flow_rate has {flows.size} values "
+                             f"for {len(ids)} locations: expected a multiple of {len(ids)}.")
+        segments = self._network.segment_index
+        table = pd.DataFrame(0.0, index=segments, columns=range(max(n_intervals, 1)))
+        if len(ids) > 0:
+            given = pd.DataFrame(flows.reshape(len(ids), n_intervals), index=ids)
+            given = given[given.index.isin(segments)]
+            table.loc[given.index] = given.to_numpy()
+        self._qlat_table = table.sort_index()
+        self._qlat_t0 = self._network.t0
+        self._qlat_hold_last = True
 
     def print_timing_summary(self,):
             if self.showtiming:
@@ -488,9 +661,14 @@ def _retrieve_last_output(results, nts, waterbodies_df,):
     qvd_columns = pd.MultiIndex.from_product(
         [range(int(nts)), ["q", "v", "d"]]
     ).to_flat_index()
-    
+
+    # Each r is one sub-network's result: r[0] = segment IDs (rows), r[1] = flow,
+    # velocity and depth per time level, 3 columns per level (q, v, d).
+    # This kernel also returns the t0 level (3*(nts+1) columns); _last_time_levels
+    # keeps only the nts routed levels t0+dt ... t0+nts*dt (3*nts columns) so they
+    # match qvd_columns. The final step is then taken below with iloc[:, -3/-2/-1].
     flowveldepth = pd.concat(
-        [pd.DataFrame(r[1], index=r[0], columns=qvd_columns) for r in results], copy=False,
+        [pd.DataFrame(_last_time_levels(r[1], nts), index=r[0], columns=qvd_columns) for r in results], copy=False,
     )
     
     # create waterbody dataframe for output to netcdf file
@@ -499,7 +677,7 @@ def _retrieve_last_output(results, nts, waterbodies_df,):
     ).to_flat_index()
     
     wbdy = pd.concat(
-        [pd.DataFrame(r[6], index=r[0], columns=i_columns) for r in results],
+        [pd.DataFrame(_last_time_levels(r[6], nts, n_vars=1), index=r[0], columns=i_columns) for r in results],
         copy=False,
     )
     
@@ -540,22 +718,28 @@ def _create_output_dataframes(results, nts, waterbodies_df,):
         Flow, velocity, and depth results
     lakeout: pandas.Dataframe
         Waterbody inflow, outflow, and elevation
+
+    Both include t0: time level 0 is t0 (the initial state of this update), and
+    level k is t0 + k*dt, for k = 0 ... nts. The kernel does not return the
+    waterbody inflow at t0, so lakeout's inflow at level 0 is NaN.
     """
+    n_levels = int(nts) + 1                     # t0, t0+dt, ..., t0+nts*dt
     qvd_columns = pd.MultiIndex.from_product(
-        [range(int(nts)), ["q", "v", "d"]]
+        [range(n_levels), ["q", "v", "d"]]
     ).to_flat_index()
     
     flowveldepth = pd.concat(
-        [pd.DataFrame(r[1], index=r[0], columns=qvd_columns) for r in results], copy=False,
+        [pd.DataFrame(_with_t0_level(r[1], nts), index=r[0], columns=qvd_columns) for r in results], copy=False,
     )
     
     # create waterbody dataframe for output to netcdf file
     i_columns = pd.MultiIndex.from_product(
-        [range(int(nts)), ["i"]]
+        [range(n_levels), ["i"]]
     ).to_flat_index()
     
+    # r[6]: waterbody inflow at t0 ... t0+nts*dt
     wbdy = pd.concat(
-        [pd.DataFrame(r[6], index=r[0], columns=i_columns) for r in results],
+        [pd.DataFrame(_with_t0_level(r[6], nts, n_vars=1), index=r[0], columns=i_columns) for r in results],
         copy=False,
     )
     
@@ -570,3 +754,91 @@ def _create_output_dataframes(results, nts, waterbodies_df,):
     # to keep track of order?
 
     return flowveldepth, lakeout 
+
+
+def _last_time_levels(values, nts, n_vars=3):
+    """
+    Values at t0+dt ... t0+nts*dt (n_vars*nts columns): flow, velocity and depth
+    (n_vars=3) or waterbody inflow (n_vars=1). The kernel may also return the
+    values at t0 (n_vars*(nts+1) columns); those are dropped.
+    """
+    return values[:, -n_vars * int(nts):]
+
+
+def _qlateral_for_steps(qlateral, qlat_t0, t0, dt, nts, qts_subdivisions, hold_last=False):
+    """
+    Lateral inflow for the nts routing steps that start at t0, one column per step.
+
+    qlateral          lateral inflow table; column j covers
+                      qlat_t0 + j*dt*qts_subdivisions ... + dt*qts_subdivisions
+    qlat_t0           model time of its first column
+    t0, dt, nts       first step, step length [s], number of steps
+    qts_subdivisions  routing steps per forcing column
+    hold_last         True: steps after the table's end take its last column
+                      False: they are an error
+    """
+    seconds_per_column = dt * qts_subdivisions
+    offset = (t0 - qlat_t0).total_seconds()
+    columns = [int((offset + k * dt) // seconds_per_column) for k in range(int(nts))]
+    if hold_last:
+        columns = [min(c, qlateral.shape[1] - 1) for c in columns]
+
+    if columns[0] < 0 or columns[-1] >= qlateral.shape[1]:
+        raise ValueError(
+            f"Lateral inflow does not cover {nts} step(s) from {t0}: the table has "
+            f"{qlateral.shape[1]} column(s) from {qlat_t0}, {seconds_per_column} s each, "
+            f"and the steps need columns {columns[0]} to {columns[-1]}.")
+    qlats = qlateral.iloc[:, columns]
+    qlats.columns = range(len(columns))
+    return qlats
+
+
+def _with_t0_level(values, nts, n_vars=3):
+    """
+    Values at t0, t0+dt, ..., t0+nts*dt (n_vars*(nts+1) columns), as this kernel
+    returns them: flow, velocity and depth (n_vars=3) or waterbody inflow
+    (n_vars=1). A kernel that leaves out t0 cannot give the t0 values, so it is
+    refused.
+    """
+    expected = n_vars * (int(nts) + 1)
+    if values.shape[1] != expected:
+        raise ValueError(
+            f"Kernel output has {values.shape[1]} columns; expected {expected} "
+            f"(t0 and {nts} step(s) of {n_vars} variable(s)). The routing kernel must return the t0 values.")
+    return values
+
+
+def _offnetwork_upstream_results(upstream_ids, upstream_fvd, nts):
+    """
+    Split the off-network upstream flows of one update into nwm_route's
+    flowveldepth_interorder: {segment ID: {"results": flat array}}.
+
+    upstream_ids  N segment IDs (BMI input upstream_id)
+    upstream_fvd  their flow, velocity and depth for this update, segment by
+                  segment, each flat by time step [q, v, d, q, v, d, ...]
+                  (BMI input upstream_fvd): N * L values, where L is
+                    3 * (nts + 1)  with the values at t0 (as this t-route returns them), or
+                    3 * nts        without them (t0+dt ... t0+nts*dt)
+                  The kernel tells the two apart by the length (mc_reach.pyx).
+    nts           number of time steps of this update
+    Returns {} when there are no off-network upstreams.
+    """
+    upstream_ids = np.asarray(upstream_ids).astype(np.int64)
+    if upstream_ids.size == 0:
+        return {}
+
+    upstream_fvd = np.asarray(upstream_fvd, dtype=np.float64).ravel()
+    if upstream_fvd.size % upstream_ids.size != 0:
+        raise ValueError(f"upstream_fvd has {upstream_fvd.size} values for {upstream_ids.size} "
+                         f"upstream segment(s): expected the same number for each.")
+    per_segment = upstream_fvd.size // upstream_ids.size
+    allowed = (3 * int(nts), 3 * (int(nts) + 1))
+    if per_segment not in allowed:
+        raise ValueError(f"upstream_fvd has {per_segment} values per upstream segment; for "
+                         f"{nts} step(s) expected {allowed[1]} (with t0) or {allowed[0]} (without).")
+
+    # copy each segment's slice: compute.py adds "position_index" to these dicts
+    return {
+        uid: {"results": upstream_fvd[i * per_segment:(i + 1) * per_segment].copy()}
+        for i, uid in enumerate(upstream_ids.tolist())
+    }
