@@ -104,7 +104,7 @@ def dump_model_collection(model_collection, csv_path, label=""):
 
 
 
-class BmiKF:
+class bmi_kf:
     """BMI wrapper for the TX fast hydrology model collection with DA."""
 
     _INPUT_VAR_NAMES = ("k", "x", "prior_discharge")
@@ -131,8 +131,8 @@ class BmiKF:
 
         # test:
         #describe(model_collection, 'bmi_KF')
-        #dump_model_collection(model_collection, "model_collection_bmi_KF.csv", label="bmi_KF")
-
+        dump_model_collection(model_collection, "model_collection_bmi_KF.csv", label="bmi_KF")
+        import pdb; pdb.set_trace()
         dt = model_collection.timedelta.seconds
         start_date = config["start_date"]
         end_date = config["end_date"]
@@ -511,4 +511,4 @@ class BmiKF:
             raise KeyError(f"Unknown BMI output variable: {name}")
 
 
-BmiTxFastHydrology = BmiKF
+BmiTxFastHydrology = bmi_kf

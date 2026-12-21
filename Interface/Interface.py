@@ -8,6 +8,7 @@ import logging
 import pathlib
 import time
 from collections import defaultdict
+import yaml
 
 # Setup system paths so Python can locate the modules
 #OLD: sys.path.append(os.path.abspath("../../src/troute-nwm/src"))
@@ -21,9 +22,10 @@ for _path in (_REPO / "src", _REPO / "src" / "troute-nwm" / "src"):
         sys.path.insert(0, str(_path))
 
 from bmi_troute import bmi_troute
-
-from tx_fast_hydrology.bmi_KF import BmiKF
+from troute import nhd_io
+from tx_fast_hydrology.bmi_KF import bmi_kf
 from tx_fast_hydrology.muskingum import Muskingum, ModelCollection
+from tx_fast_hydrology.nutils import _aqat_par
 
 LOG = logging.getLogger("")
 
@@ -31,8 +33,10 @@ LOG = logging.getLogger("")
 # ---------------------------------------------------------------------------
 # Gage subnetworks: t-route network -> KF model collection
 #   build_gage_subnetworks       t-route network          -> subnetwork dict
-#   build_gage_subnetworks_1dnp  subnetwork dict          -> packed 1-D int64 array
-#   model_collection_from_1dnp   packed 1-D array         -> tx_fast_hydrology ModelCollection
+#   then, by KF.yaml model_collection_from (see below):
+#     model_collection_from_gage_subnetworks  subnetwork dict -> ModelCollection
+#     build_gage_subnetworks_1dnp + model_collection_from_1dnp
+#                                  subnetwork dict -> packed 1-D int64 array -> ModelCollection
 # Kept here so neither t-route nor tx_fast_hydrology needs KF-coupling code.
 # ---------------------------------------------------------------------------
 def build_gage_subnetworks(network, data_assimilation_parameters, usgs_df=None):
@@ -72,7 +76,8 @@ def build_gage_subnetworks(network, data_assimilation_parameters, usgs_df=None):
       'summary'       pandas.DataFrame, one row per subnetwork
 
     Called once from Interface._initialize_models(), with t-route's network, DA parameters
-    and usgs_df; build_gage_subnetworks_1dnp packs the result for the KF model collection.
+    and usgs_df; model_collection_from_gage_subnetworks (or build_gage_subnetworks_1dnp +
+    model_collection_from_1dnp) turns the result into the KF model collection.
     """
     gsn_parameters = (data_assimilation_parameters or {}).get("gage_subnetworks") or {}
     if not gsn_parameters.get("enabled", False):
@@ -281,6 +286,191 @@ def build_gage_subnetworks(network, data_assimilation_parameters, usgs_df=None):
     '''
     return out
 
+# ---------------------------------------------------------------------------
+# Gage subnetworks -> KF model collection, two equivalent paths (KF.yaml
+# `model_collection_from`, see Interface._initialize_models):
+#
+#   "gage_subnetworks" (default)  model_collection_from_gage_subnetworks
+#                                 subnetwork dict -> ModelCollection, directly
+#   "1dnp"                        build_gage_subnetworks_1dnp -> packed 1-D int64 array
+#                                 -> model_collection_from_1dnp
+#                                 (model_collection_info_from_1dnp) -> ModelCollection.
+#                                 The flat array is the form to use if the subnetworks
+#                                 ever come from t-route across a BMI.
+#
+# Both use the same helpers, so they build identical model collections:
+#   _order_subnetwork     segments -> reach order (outlet first) and endnodes
+#   _kf_model_dict        reach order, endnodes, reach values -> one model's dict
+#   _muskingum_collection model dicts -> Muskingum models in a ModelCollection
+# ---------------------------------------------------------------------------
+def _order_subnetwork(segments, connections, name=""):
+    """
+    Order one subnetwork's segments for a tx_fast_hydrology model.
+
+    segments     the subnetwork's segment IDs
+    connections  t-route network.connections, {segment: [downstream segment]}
+    Returns (order, endnodes):
+      order     segment IDs, outlet first, then breadth-first upstream; position i
+                is startnode i
+      endnodes  for each position, the position of the segment it drains into inside
+                the subnetwork; 0 when it drains to nothing inside it, so the outlet
+                (position 0) points to itself, which is how tx_fast_hydrology marks
+                the outlet (startnodes == endnodes). Any other outlet also points
+                to position 0 (a warning names them).
+    """
+    segs = set(segments)
+
+    # upstream neighbours inside this subnetwork
+    upstream = {s: [] for s in segs}
+    for s in segs:
+        for d in connections.get(s, []):
+            if d in segs:
+                upstream[d].append(s)
+
+    # order: outlet(s) first, then breadth-first upstream
+    outlets = sorted(s for s in segs
+                     if not any(d in segs for d in connections.get(s, [])))
+    order, seen, queue = [], set(outlets), list(outlets)
+    while queue:
+        s = queue.pop(0)
+        order.append(s)
+        for u in sorted(upstream[s]):
+            if u not in seen:
+                seen.add(u)
+                queue.append(u)
+    order += sorted(segs - seen)          # safety: anything not reached
+
+    local = {s: i for i, s in enumerate(order)}
+    endnodes = []
+    for s in order:
+        ds = [d for d in connections.get(s, []) if d in segs]
+        endnodes.append(local[ds[0]] if ds else 0)
+
+    if len(outlets) > 1:
+        LOG.warning(f"KF model {name}: {len(outlets)} outlets {outlets}; outlets other "
+                    f"than {order[0]} point to it (endnode 0).")
+    return order, endnodes
+
+
+def _kf_model_dict(name, reach_ids, endnodes, datetime, timedelta, reach_values):
+    """
+    One tx_fast_hydrology model's dict (what Muskingum(...) takes, as in a model
+    collection JSON file).
+
+    name          model name (str)
+    reach_ids     reach IDs in model order (position i = startnode i)
+    endnodes      startnode of the reach each one drains into; the outlet points to
+                  itself
+    datetime, timedelta   start time (UTC) and time step of the model
+    reach_values  None or DataFrame (index = reach IDs as str, no duplicates) with any
+                  of the columns 'dx', 'K', 'X', 'o_t', taken in reach_ids order;
+                  zeros for a column that is not given, an error for a reach without
+                  a value in a given column
+    """
+    reach_ids = [str(r) for r in reach_ids]
+    n = len(reach_ids)
+    endnodes = np.asarray(endnodes, dtype=np.int64)
+    if endnodes.size != n:
+        raise ValueError(f'model {name}: expected {n} endnodes, got {endnodes.size}')
+    if n and (endnodes.min() < 0 or endnodes.max() >= n):
+        raise ValueError(f'model {name}: endnodes must be between 0 and {n - 1}')
+    startnodes = np.arange(n, dtype=np.int64)          # 0 .. n-1
+    if (startnodes == endnodes).sum() != 1:
+        raise ValueError(f'model {name}: needs exactly one outlet (startnode == endnode)')
+
+    def column(field):
+        if reach_values is None or field not in reach_values.columns:
+            return np.zeros(n, dtype=np.float64)
+        values = reach_values[field].reindex(reach_ids)
+        if values.isna().any():
+            missing = values.index[values.isna()].tolist()
+            raise ValueError(f"model {name}: '{field}' missing for {len(missing)} of {n} reaches, "
+                             f"e.g. {missing[:5]}")
+        return values.to_numpy(dtype=np.float64)
+
+    return {
+        'name': str(name),
+        'datetime': datetime,
+        'timedelta': timedelta,
+        'reach_ids': reach_ids,
+        'startnodes': startnodes,
+        'endnodes': endnodes,
+        'K': column('K'),
+        'X': column('X'),
+        'o_t': column('o_t'),
+        'dx': column('dx'),
+        'paths': [],
+    }
+
+
+def _prepare_reach_values(reach_values):
+    """reach_values with str index (the type of reach_ids) and no duplicate IDs."""
+    if reach_values is None:
+        return None
+    reach_values = reach_values.copy()
+    reach_values.index = pd.Index(reach_values.index).astype(str)
+    return reach_values[~reach_values.index.duplicated(keep="first")]
+
+
+def _default_times(datetime, timedelta):
+    """Placeholders when not given: 2022-08-22 00:00 UTC, 5 min."""
+    datetime = pd.Timestamp('2022-08-22 00:00:00', tz='UTC') if datetime is None else pd.Timestamp(datetime)
+    timedelta = pd.Timedelta(minutes=5) if timedelta is None else pd.Timedelta(timedelta)
+    return datetime, timedelta
+
+
+def _muskingum_collection(model_dicts, load_optional=True, **kwargs):
+    """
+    Muskingum models from model dicts, in a ModelCollection (`kwargs`, e.g. name=...).
+    Muskingum computes alpha, beta, chi, gamma from K, X and timedelta when each model
+    is created. Inflows i_t = sum of the upstream reaches' outflows o_t are then set
+    here (outlet self-loop excluded) so they do not depend on the tx_fast_hydrology
+    version: upstream Muskingum.init_states also adds the outlet's own outflow.
+    """
+    models = [Muskingum(model_dict, load_optional=load_optional) for model_dict in model_dicts]
+    for model in models:
+        i_t = np.zeros(model.n, dtype=np.float64)
+        upstream_edges = model.startnodes != model.endnodes
+        np.add.at(i_t, model.endnodes[upstream_edges], model.o_t_next[model.startnodes[upstream_edges]])
+        model.init_states(o_t_next=model.o_t_next.copy(), i_t_next=i_t)
+        model.o_t_prev[:] = model.o_t_next
+        model.i_t_prev[:] = model.i_t_next
+        model.save_state()
+    return ModelCollection(models, **kwargs)
+
+
+def model_collection_from_gage_subnetworks(gage_subnetworks, connections, datetime=None,
+                                           timedelta=None, reach_values=None,
+                                           load_optional=True, **kwargs):
+    """
+    Build the KF model collection directly from the gage subnetworks, without the
+    packed 1-D array. Gives the same ModelCollection as
+        model_collection_from_1dnp(build_gage_subnetworks_1dnp(gage_subnetworks, connections), ...)
+
+    gage_subnetworks  dict returned by build_gage_subnetworks ({} when disabled)
+    connections       t-route network.connections, {segment: [downstream segment]}
+    datetime, timedelta, reach_values, load_optional, kwargs
+                      as in model_collection_from_1dnp
+    Subnetwork k becomes model k-1 ('0', '1', ...). Returns None when there are no
+    gage subnetworks (gage_subnetworks.enabled is False or no gages).
+    """
+    gsn = gage_subnetworks or {}
+    if not gsn.get("segments"):
+        LOG.warning("model_collection_from_gage_subnetworks: no gage subnetworks "
+                    "(data_assimilation_parameters.gage_subnetworks.enabled is False or no gages).")
+        return None
+    datetime, timedelta = _default_times(datetime, timedelta)
+    reach_values = _prepare_reach_values(reach_values)
+
+    model_dicts = []
+    for k in sorted(gsn["segments"]):
+        name = str(k - 1)
+        order, endnodes = _order_subnetwork(gsn["segments"][k], connections, name)
+        model_dicts.append(_kf_model_dict(name, order, endnodes, datetime, timedelta, reach_values))
+    LOG.info(f"model_collection_from_gage_subnetworks: {len(model_dicts)} KF models.")
+    return _muskingum_collection(model_dicts, load_optional=load_optional, **kwargs)
+
+
 def build_gage_subnetworks_1dnp(gage_subnetworks, connections):
     """
     Pack the gage subnetworks (build_gage_subnetworks above) into one
@@ -296,7 +486,7 @@ def build_gage_subnetworks_1dnp(gage_subnetworks, connections):
 
     Flowpaths are ordered from the model outlet upstream (breadth-first), so the
     outlet is startnode 0 and its endnode 0 is a self-loop, which is how
-    tx_fast_hydrology marks the outlet (startnodes == endnodes).
+    tx_fast_hydrology marks the outlet (startnodes == endnodes); see _order_subnetwork.
     Returns an empty array when gage subnetworks are not enabled.
 
     gage_subnetworks : dict returned by build_gage_subnetworks ({} when disabled)
@@ -310,38 +500,7 @@ def build_gage_subnetworks_1dnp(gage_subnetworks, connections):
 
     packed = []
     for k in sorted(gsn["segments"]):
-        segs = set(gsn["segments"][k])
-
-        # upstream neighbours inside this subnetwork
-        upstream = {s: [] for s in segs}
-        for s in segs:
-            for d in connections.get(s, []):
-                if d in segs:
-                    upstream[d].append(s)
-
-        # order: outlet(s) first, then breadth-first upstream
-        outlets = sorted(s for s in segs
-                         if not any(d in segs for d in connections.get(s, [])))
-        order, seen, queue = [], set(outlets), list(outlets)
-        while queue:
-            s = queue.pop(0)
-            order.append(s)
-            for u in sorted(upstream[s]):
-                if u not in seen:
-                    seen.add(u)
-                    queue.append(u)
-        order += sorted(segs - seen)          # safety: anything not reached
-
-        local = {s: i for i, s in enumerate(order)}
-        endnodes = []
-        for s in order:
-            ds = [d for d in connections.get(s, []) if d in segs]
-            endnodes.append(local[ds[0]] if ds else 0)
-
-        if len(outlets) > 1:
-            LOG.warning(f"gage_subnetworks_1dnp: model {k - 1} has {len(outlets)} outlets "
-                        f"{outlets}; outlets other than {order[0]} point to it (endnode 0).")
-
+        order, endnodes = _order_subnetwork(gsn["segments"][k], connections, str(k - 1))
         packed += [k - 1, len(order)] + order + endnodes
 
     LOG.info(f"gage_subnetworks_1dnp: {len(gsn['segments'])} KF models.")
@@ -365,7 +524,7 @@ def model_collection_info_from_1dnp(gage_subnetworks_1dnp, datetime=None, timede
 
     From `reach_values` (optional DataFrame, index = reach/segment IDs, any of the columns
     'dx', 'K', 'X', 'o_t'), taken in each model's reach_ids order; zeros for a column
-    that is not given:
+    that is not given (see _kf_model_dict):
         'dx'          np.ndarray float64     reach length [m]
         'K'           np.ndarray float64     Muskingum K [s]
         'X'           np.ndarray float64     Muskingum X [-]
@@ -377,55 +536,21 @@ def model_collection_info_from_1dnp(gage_subnetworks_1dnp, datetime=None, timede
         'paths'       list                   []
     """
     a = np.asarray(gage_subnetworks_1dnp).ravel().astype(np.int64)
-    datetime = pd.Timestamp('2022-08-22 00:00:00', tz='UTC') if datetime is None else pd.Timestamp(datetime)
-    timedelta = pd.Timedelta(minutes=5) if timedelta is None else pd.Timedelta(timedelta)
-    if reach_values is not None:
-        reach_values = reach_values.copy()
-        reach_values.index = pd.Index(reach_values.index).astype(str)     # same type as reach_ids
-        reach_values = reach_values[~reach_values.index.duplicated(keep="first")]
+    datetime, timedelta = _default_times(datetime, timedelta)
+    reach_values = _prepare_reach_values(reach_values)
     models = {}
     i = 0
     while i < a.size:
-        # ---- from the 1-D array ------------------------------------------
+        # ---- unpack one model from the 1-D array --------------------------
         name = str(int(a[i]))                              # '0'
         n = int(a[i + 1])                                  # 44
-        reach_ids = [str(r) for r in a[i + 2:i + 2 + n].tolist()]
-
+        reach_ids = a[i + 2:i + 2 + n].tolist()
         endnodes = a[i + 2 + n:i + 2 + 2 * n].copy()
         if len(reach_ids) != n or endnodes.size != n:
             raise ValueError(f'model {name}: expected {n} reach ids and {n} endnodes')
-        if endnodes.min() < 0 or endnodes.max() >= n:
-            raise ValueError(f'model {name}: endnodes must be between 0 and {n - 1}')
-
-        startnodes = np.arange(n, dtype=np.int64)          # 0 .. n-1
-        if (startnodes == endnodes).sum() != 1:
-            raise ValueError(f'model {name}: needs exactly one outlet (startnode == endnode)')
         i += 2 + 2 * n
 
-        # ---- reach values (t-route), in reach_ids order -------------------
-        def column(field):
-            if reach_values is None or field not in reach_values.columns:
-                return np.zeros(n, dtype=np.float64)
-            values = reach_values[field].reindex(reach_ids)
-            if values.isna().any():
-                missing = values.index[values.isna()].tolist()
-                raise ValueError(f"model {name}: '{field}' missing for {len(missing)} of {n} reaches, "
-                                 f"e.g. {missing[:5]}")
-            return values.to_numpy(dtype=np.float64)
-
-        model = {
-            'name': name,
-            'datetime': datetime,
-            'timedelta': timedelta,
-            'reach_ids': reach_ids,
-            'startnodes': startnodes,
-            'endnodes': endnodes,
-            'K': column('K'),
-            'X': column('X'),
-            'o_t': column('o_t'),
-            'dx': column('dx'),
-            'paths': [],
-        }
+        model = _kf_model_dict(name, reach_ids, endnodes, datetime, timedelta, reach_values)
         models[name] = {'model': model, 'sinks': [], 'sources': []}
     return {'models': models, 'connections': {}}
 
@@ -437,26 +562,13 @@ def model_collection_from_1dnp(gage_subnetworks_1dnp, datetime=None, timedelta=N
     (Formerly the classmethod ModelCollection.from_1dnp in muskingum.py.)
 
     reach_values  optional DataFrame (index = reach/segment IDs; columns dx, K, X, o_t),
-                  see model_collection_info_from_1dnp. Muskingum computes alpha, beta,
-                  chi, gamma from K, X and `timedelta` when each model is created.
+                  see model_collection_info_from_1dnp.
     `kwargs` are passed to ModelCollection (e.g. name=...).
     """
     info = model_collection_info_from_1dnp(gage_subnetworks_1dnp, datetime, timedelta,
                                            reach_values=reach_values)
-    models = [Muskingum(model_info['model'], load_optional=load_optional)
-              for model_info in info['models'].values()]
-    # Inflows i_t = sum of the upstream reaches' outflows o_t. Set here (outlet self-loop
-    # excluded) so it does not depend on the tx_fast_hydrology version: upstream
-    # Muskingum.init_states also adds the outlet's own outflow to its inflow.
-    for model in models:
-        i_t = np.zeros(model.n, dtype=np.float64)
-        upstream_edges = model.startnodes != model.endnodes
-        np.add.at(i_t, model.endnodes[upstream_edges], model.o_t_next[model.startnodes[upstream_edges]])
-        model.init_states(o_t_next=model.o_t_next.copy(), i_t_next=i_t)
-        model.o_t_prev[:] = model.o_t_next
-        model.i_t_prev[:] = model.i_t_next
-        model.save_state()
-    return ModelCollection(models, **kwargs)
+    return _muskingum_collection([model_info['model'] for model_info in info['models'].values()],
+                                 load_optional=load_optional, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -547,65 +659,190 @@ def measurements_from_usgs_df(usgs_df, reach_ids, start_date, end_date, dt,
     return m
 
 
+def observation_availability(usgs_df, gage_reach_ids, start_date, end_date, dt,
+                             how="instantaneous"):
+    """
+    Which gages have an observation at each KF time, from t-route's usgs_df before
+    any gap filling (measurements_from_usgs_df fills gaps, so the KF table itself
+    cannot tell an observation from a filled value).
+
+    usgs_df         t-route usgs_df (index = segment IDs, columns = naive UTC times)
+    gage_reach_ids  the KF's gage reaches (the measurements' columns), str
+    start_date, end_date, dt, how   as in measurements_from_usgs_df
+    Returns a bool DataFrame: index = KF times (UTC, every dt from start_date to
+    end_date), columns = gage_reach_ids; True where
+        how="instantaneous": usgs_df has a value at exactly that time
+        how="mean":          usgs_df has at least one value in [t, t + dt), the
+                             interval resample(dt).mean() averages into t
+    A gage or time that usgs_df does not have is False.
+    """
+    gage_reach_ids = [str(g) for g in gage_reach_ids]
+    times = pd.date_range(_as_utc(start_date), _as_utc(end_date), freq=f"{int(dt)}s")
+    available = pd.DataFrame(False, index=times, columns=pd.Index(gage_reach_ids, dtype=object))
+    if usgs_df is None or usgs_df.empty or not gage_reach_ids:
+        return available
+
+    # same table as measurements_from_usgs_df: rows = UTC times, columns = reach IDs (str)
+    m = usgs_df.T.astype(np.float64)
+    obs_times = pd.DatetimeIndex(pd.to_datetime(m.index))
+    m.index = obs_times.tz_localize("UTC") if obs_times.tz is None else obs_times.tz_convert("UTC")
+    m.columns = pd.Index([str(c).replace("wb-", "") for c in m.columns], dtype=object)
+    m = m.sort_index()
+    m = m.loc[:, ~m.columns.duplicated()]
+    m = m.reindex(columns=gage_reach_ids)
+
+    has_value = m.notna()
+    if how == "mean":
+        has_value = has_value.resample(f"{int(dt)}s").max().fillna(False).astype(bool)
+    elif how != "instantaneous":
+        raise ValueError(f"how must be 'instantaneous' or 'mean', not {how!r}")
+    has_value = has_value.reindex(times).fillna(False).astype(bool)
+    available.loc[:, :] = has_value.to_numpy()
+    return available
+
+
+def _check_cycle_times(t_star, restart_time, end_time, dt):
+    """
+    Stop with an error unless the cycle's times fall on t-route steps:
+    - T* (= now - lookback) on the dt clock grid (e.g. 02:05, 02:10 for dt = 300 s; it
+      need not be the top of the hour). usgs_df and the KF measurements are on that
+      grid (resample(dt) bins from midnight), so a KF time off it would never have a
+      measurement. Whole minutes too, since restart files are named to the minute.
+    - the restart time T* + cycle a whole number of steps after T*, and within the run,
+      so a step lands on it and the restart for the next cycle is written.
+    """
+    t_star_seconds = (t_star - t_star.normalize()).total_seconds()
+    if t_star.second or t_star.microsecond or t_star_seconds % dt:
+        raise ValueError(f"the cycle start T* = now - lookback = {t_star} is not on the t-route "
+                         f"time grid (every {dt} s from midnight); choose now and lookback so it is.")
+    steps_to_restart = (restart_time - t_star).total_seconds() / dt
+    if abs(steps_to_restart - round(steps_to_restart)) > 1e-9:
+        raise ValueError(f"the restart time T* + cycle = {restart_time} is not a whole number of "
+                         f"t-route steps ({dt} s) after T* = {t_star}; no restart would be written.")
+    if not t_star < restart_time <= end_time:
+        raise ValueError(f"the restart time T* + cycle = {restart_time} must be after T* = {t_star} "
+                         f"and no later than the end of the run, {end_time}.")
+
+
+def _restart_folder(restart_parameters, output_parameters):
+    """
+    Folder of t-route's lite restart files, relative to its YAML's folder (or absolute):
+    the folder of restart_parameters.lite_channel_restart_file, otherwise
+    output_parameters.lite_restart.lite_restart_output_directory, otherwise restart/.
+    """
+    configured = (restart_parameters or {}).get("lite_channel_restart_file")
+    if configured:
+        return Path(configured).parent
+    lite = ((output_parameters or {}).get("lite_restart") or {})
+    return Path(lite.get("lite_restart_output_directory") or "restart")
+
+
+def merge_observations(usgs_df, extra_measurements):
+    """
+    Add measurements from another source to t-route's usgs_df (e.g. estimates for a
+    short window after the current time). Where both have a value, usgs_df's is kept.
+
+    usgs_df             t-route usgs_df: index = segment IDs, columns = times (naive UTC)
+    extra_measurements  None, or a DataFrame of the same layout (index = segment IDs,
+                        columns = times, discharge in m3/s; NaN = none)
+    Returns usgs_df with the extra segments and times added.
+    """
+    if extra_measurements is None or len(extra_measurements) == 0:
+        return usgs_df
+
+    def tidy(df):
+        df = df.copy()
+        times = pd.DatetimeIndex(pd.to_datetime(df.columns))
+        df.columns = times.tz_convert("UTC").tz_localize(None) if times.tz is not None else times
+        df.index = pd.Index(df.index).astype(np.int64)
+        return df.astype(np.float64)
+
+    extra = tidy(extra_measurements)
+    if usgs_df is None or usgs_df.empty:
+        return extra.sort_index(axis=1)
+    return tidy(usgs_df).combine_first(extra).sort_index(axis=1)
+
+
 class Interface:
-    def __init__(self, yaml_file_path_troute, yaml_file_path_KF):
+    def __init__(self, yaml_file_path_troute, yaml_file_path_KF, extra_measurements=None):
+        """
+        yaml_file_path_troute  t-route YAML (its start_datetime and restart file set the
+                               start: the current workflow)
+        yaml_file_path_KF      KF YAML
+        extra_measurements     optional measurements from another source, added to
+                               t-route's usgs_df for the KF (see merge_observations),
+                               e.g. estimates for a short window after now
+        For an operational hourly cycle with a lookback, use Interface.run_cycle.
+        """
         self.yaml_file_path_troute = Path(yaml_file_path_troute)
         self.yaml_file_path_KF = Path(yaml_file_path_KF)
+        self._extra_measurements = extra_measurements
 
-        #OLD: self.troute_model = BmiTroute()
-        self.troute_model = bmi_troute()      # src/bmi_troute.py (troute_model.py underneath)
-        self.KF_model = BmiKF()
+        #OLD: self.troute_bmi = BmiTroute()
+        self.troute_bmi = bmi_troute()      # src/bmi_troute.py (troute_model.py underneath)
+        self.kf_bmi = bmi_kf()
 
         #self.index_crosswalk_cache = None
 
         self._time_history = []
         self._discharge_history = []
         self._reach_columns = None
-        
+        self._kf_log = []          # one row per step with the KF on: which sub-models it filtered
+
         self._initialize_models()
         #self._verify_compatibility()
         
 
     def _initialize_models(self):
+        import pdb; pdb.set_trace()
         original_dir = os.getcwd()
         try:
             os.chdir(self.yaml_file_path_troute.parent)
             # The t-route YAML has no bmi_parameters, so the BMI reads the network,
             # initial states (restart files), lateral inflow and DA observations for
             # the whole simulation from the files in it, with t-route's own readers.
-            self.troute_model.initialize(self.yaml_file_path_troute.name)           
+            self.troute_bmi.initialize(self.yaml_file_path_troute.name)           
         finally:
             os.chdir(original_dir)
 
         # t-route objects behind the BMI, read here only to set up the KF (network
         # topology, gages, usgs_df, parameters); update() uses BMI calls only
-        self.troute = self.troute_model._model
-        network = self.troute._network   
+        self.troute_core = self.troute_bmi._model
+        network = self.troute_core._network   
         self._troute_start = _as_utc(network.t0)          # BMI time 0     
-
+        import pdb; pdb.set_trace()
         # Gage subnetworks from t-route's network (built here, not inside t-route)
         self.gage_subnetworks = build_gage_subnetworks(
             network,
-            self.troute._data_assimilation_parameters,
-            getattr(self.troute._data_assimilation, "usgs_df", None),  # only for observed_gages_only
+            self.troute_core._data_assimilation_parameters,
+            getattr(self.troute_core._data_assimilation, "usgs_df", None),  # only for observed_gages_only
 
         )
-        self.gage_subnetworks_1dnp = build_gage_subnetworks_1dnp(
-            self.gage_subnetworks, network.connections)
 
         # KF time step = t-route routing dt (forcing_parameters.dt in the t-route YAML, e.g. 300 s).
         # It sets the model collection's timedelta, hence the Muskingum coefficients, the KF
         # step and the time step of the measurements built below. Each update() routes
         # t-route this long, then filters once.
-        self.kf_dt = int(self.troute._forcing_parameters["dt"])
+        self.kf_dt = int(self.troute_core._forcing_parameters["dt"])
 
         # KF settings used below (KF.yaml): start/end dates, measurement settings, ...
-        kf_config = self.KF_model.load_config(self.yaml_file_path_KF)
+        kf_config = self.kf_bmi.load_config(self.yaml_file_path_KF)
 
         # Build the KF model collection and hand it to the KF model before it initializes
-        # (BmiKF.load_and_build_inputs uses it instead of network_file_path).
-        # datetime is a placeholder; BmiKF.prepare_model sets the start time from KF.yaml.
-        if len(self.gage_subnetworks_1dnp) > 0:
+        # (bmi_kf.load_and_build_inputs uses it instead of network_file_path via Json file).
+        # datetime is a placeholder; bmi_kf.prepare_model sets the start time from KF.yaml.
+        # KF.yaml model_collection_from chooses how (same result either way):
+        #   gage_subnetworks (default)  directly from the subnetwork dict
+        #                               - Use this when t-route and the KF run in one Python process through the Interface, as now. 
+        #   1dnp                        via the packed 1-D array (self.gage_subnetworks_1dnp)
+        #                               - Use this Only if you plan to pass the topology through a BMI to a KF that can't read 
+        #                                 t-route's objects directly, or need the array format for comparison with older results.
+        # 
+        model_collection_from = str(kf_config.get("model_collection_from", "gage_subndetworks")).strip().lower()
+        if model_collection_from not in ("gage_subnetworks", "1dnp"):
+            raise ValueError(f"KF.yaml model_collection_from must be 'gage_subnetworks' or '1dnp', "
+                             f"not {model_collection_from!r}")
+        if self.gage_subnetworks.get("segments"):
             # Reach values from t-route's BMI outputs at time 0, by segment ID (taken in
             # each sub-model's reach_ids order). After initialize() they hold t-route's
             # initial states, i.e. what it read from its channel restart file, so the KF
@@ -615,34 +852,47 @@ class Interface:
             #   K    <- channel_water_flow__muskingum_k                  [s]     (k0)
             #   X    <- channel_water_flow__muskingum_x                  [-]     (x0)
             # A segment without a value (e.g. not in the restart file) is NaN there, and
-            # model_collection_from_1dnp stops with the KF reaches that lack it.
+            # building the model collection stops with the KF reaches that lack it.
             reach_values = pd.DataFrame({
-                "dx": _bmi_get(self.troute_model, "channel__length"),
-                "o_t": _bmi_get(self.troute_model, "channel_exit_water_x-section__volume_flow_rate"),
-                "K": _bmi_get(self.troute_model, "channel_water_flow__muskingum_k"),
-                "X": _bmi_get(self.troute_model, "channel_water_flow__muskingum_x"),
-            }, index=_bmi_get(self.troute_model, "channel_segment__id"))
+                "dx": _bmi_get(self.troute_bmi, "channel__length"),
+                "o_t": _bmi_get(self.troute_bmi, "channel_exit_water_x-section__volume_flow_rate"),
+                "K": _bmi_get(self.troute_bmi, "channel_water_flow__muskingum_k"),
+                "X": _bmi_get(self.troute_bmi, "channel_water_flow__muskingum_x"),
+            }, index=_bmi_get(self.troute_bmi, "channel_segment__id"))
             if self._troute_start != _as_utc(kf_config["start_date"]):
                 LOG.warning(f"t-route starts at {self._troute_start}, but the KF start_date is "
                             f"{_as_utc(kf_config['start_date'])}")
 
-            self.KF_model.troute_model_collection = model_collection_from_1dnp(
-                self.gage_subnetworks_1dnp,
-                datetime=_as_utc(network.t0),
-                timedelta=pd.Timedelta(seconds=self.kf_dt),
-                reach_values=reach_values,
-            )
+            if model_collection_from == "1dnp":
+                self.gage_subnetworks_1dnp = build_gage_subnetworks_1dnp(
+                    self.gage_subnetworks, network.connections)
+                self.kf_bmi.troute_model_collection = model_collection_from_1dnp(
+                    self.gage_subnetworks_1dnp,
+                    datetime=_as_utc(network.t0),
+                    timedelta=pd.Timedelta(seconds=self.kf_dt),
+                    reach_values=reach_values,
+                )
+            else:
+                self.kf_bmi.troute_model_collection = model_collection_from_gage_subnetworks(
+                    self.gage_subnetworks,
+                    network.connections,
+                    datetime=_as_utc(network.t0),
+                    timedelta=pd.Timedelta(seconds=self.kf_dt),
+                    reach_values=reach_values,
+                )
 
         # Build the KF measurements from t-route's usgs_df and hand them to the KF model
-        # (BmiKF.load_and_build_inputs uses them instead of measurement_file_path +
+        # (bmi_kf.load_and_build_inputs uses them instead of measurement_file_path +
         # usgs_to_comid_file_path). Only with the t-route model collection: its reach IDs
         # are t-route segment IDs, the same IDs as usgs_df.
-        model_collection = getattr(self.KF_model, "troute_model_collection", None)
-        usgs_df = getattr(self.troute._data_assimilation, "usgs_df", None)
+        model_collection = getattr(self.kf_bmi, "troute_model_collection", None)
+        usgs_df = getattr(self.troute_core._data_assimilation, "usgs_df", None)
+        # measurements from another source (e.g. estimates after now), for the KF only
+        usgs_df = merge_observations(usgs_df, self._extra_measurements)
         if model_collection is not None and usgs_df is not None and not usgs_df.empty:
-            kf_config = self.KF_model.load_config(self.yaml_file_path_KF)
+            kf_config = self.kf_bmi.load_config(self.yaml_file_path_KF)
             truthy = ["true", "1", "yes", "t"]
-            self.KF_model.troute_measurements = measurements_from_usgs_df(
+            self.kf_bmi.troute_measurements = measurements_from_usgs_df(
                 usgs_df,
                 reach_ids=[r for model in model_collection.models.values() for r in model.reach_ids],
                 start_date=kf_config["start_date"],
@@ -651,10 +901,22 @@ class Interface:
                 how=kf_config.get("measurement_resample", "instantaneous"),
                 drop_gages_with_gaps=kf_config.get("drop_gages_with_gaps", "true").strip().lower() in truthy,
             )
+            # which gage has a real observation (not a filled gap) at each KF time;
+            # run()/update() apply the KF only where every gage of a sub-model has one
+            self._obs_available = observation_availability(
+                usgs_df,
+                self.kf_bmi.troute_measurements.columns,
+                start_date=kf_config["start_date"],
+                end_date=kf_config["end_date"],
+                dt=self.kf_dt,
+                how=kf_config.get("measurement_resample", "instantaneous"),
+            )
+        else:
+            self._obs_available = pd.DataFrame(dtype=bool)
 
         try:
             os.chdir(self.yaml_file_path_KF.parent)
-            self.KF_model.initialize(self.yaml_file_path_KF.name)
+            self.kf_bmi.initialize(self.yaml_file_path_KF.name)
         finally:
             os.chdir(original_dir)
 
@@ -662,14 +924,22 @@ class Interface:
         # sub-model's own order, and its outlet (transmissive boundary)
         self._kf_segment_ids = {
             name: np.asarray(model.reach_ids, dtype=np.int64)
-            for name, model in self.KF_model.model_collection.models.items()
+            for name, model in self.kf_bmi.model_collection.models.items()
         }
         self._kf_outlets = {
             name: model.startnodes[model.startnodes == model.endnodes].item()
-            for name, model in self.KF_model.model_collection.models.items()
+            for name, model in self.kf_bmi.model_collection.models.items()
         }
+        # each sub-model's gage reaches (str); none when no KF is bound to it (no gage
+        # with measurements)
+        self._kf_gages = {
+            name: [str(g) for g in model.callbacks["kf"].gage_reach_ids] if "kf" in model.callbacks else []
+            for name, model in self.kf_bmi.model_collection.models.items()
+        }
+        import pdb; pdb.set_trace()
+
         # positions of t-route's channel segments on its BMI segment grid
-        segment_ids = _bmi_get(self.troute_model, "channel_segment__id")
+        segment_ids = _bmi_get(self.troute_bmi, "channel_segment__id")
         self._segment_position = pd.Series(np.arange(segment_ids.size), index=segment_ids)
         all_ids = np.concatenate(list(self._kf_segment_ids.values())) if self._kf_segment_ids else np.zeros(0, dtype=np.int64)
         missing = pd.Index(all_ids).difference(self._segment_position.index)
@@ -677,22 +947,9 @@ class Interface:
             raise ValueError(f"{len(missing)} KF reach(es) are not on t-route's segment grid, "
                              f"e.g. {list(missing[:5])}")       
 
-    #def _verify_compatibility(self):
-        #dt_troute = self.troute_model.get_time_step()
-        #dt_kf = self.KF_model.get_time_step()
-        #if dt_troute != dt_kf:
-        #    raise ValueError(f"Time step mismatch: Troute ({dt_troute}) vs KF ({dt_kf})")
-
-        #start_troute = self.troute_model.get_start_datetime()
-        #start_kf = self.KF_model.get_start_datetime()
-
-        #start_KF should be ahead of t-route by dt_troute.
-        #if start_troute != start_kf - pd.Timedelta(seconds=dt_troute):
-        #    raise ValueError(f"Start datetime mismatch: Troute ({start_troute}) should be ahead of KF ({start_kf}) by {dt_troute} seconds")
-
     def _troute_time(self, bmi=None):
         """t-route's current model time (UTC): BMI time [s] after the start."""
-        bmi = bmi or self.troute_model
+        bmi = bmi or self.troute_bmi
         return self._troute_start + pd.Timedelta(seconds=bmi.get_current_time())
     
 
@@ -702,7 +959,7 @@ class Interface:
         outputs: qd0 (discharge, m3/s), x0 (Muskingum X) and k0 (Muskingum K, s) of
         the last routing step.
         """
-        bmi = bmi or self.troute_model
+        bmi = bmi or self.troute_bmi
         return pd.DataFrame({
             "qd0": _bmi_get(bmi, "channel_exit_water_x-section__volume_flow_rate"),
             "x0": _bmi_get(bmi, "channel_water_flow__muskingum_x"),
@@ -716,7 +973,7 @@ class Interface:
         current discharge, with the initial discharge set for the next update
         (e.g. the KF posterior) in its place.
         """
-        bmi = bmi or self.troute_model
+        bmi = bmi or self.troute_bmi
         discharge = self._troute_states(bmi)["qd0"].copy()
         initial = _bmi_get(bmi, "channel_exit_water_x-section__initial_volume_flow_rate")
         given = np.isfinite(initial)
@@ -724,50 +981,104 @@ class Interface:
         return discharge
      
 
+    # -----------------------------------------------------------------------
+    # Running: one function for every kind of run
+    #
+    # Order of a coupled step (t = t-route's current time):
+    #   1. KF at t:  t-route's state at t (q_t, with k_t, x_t of the step that ended at
+    #                t; at t0 the restart's q0, k0, x0) is the prior; the KF filters
+    #                it with the measurements at t -> q_t*.
+    #   2. t-route:  routes t -> t + dt starting from q_t* -> q_t+dt, k_t+dt, x_t+dt.
+    # Then time is t + dt and the step repeats. So the first filter is at t0, on the
+    # restart state, before any routing.
+    # -----------------------------------------------------------------------
+    def run(self, num_steps, use_kf=True, on_copy=False, record=True, filter_at_start=None):
+        """
+        Run num_steps coupled steps of kf_dt seconds (see the order above).
+
+        num_steps  number of steps (t-route routes num_steps times)
+        use_kf     True:  at the start of every step, the KF filters t-route's state
+                          at the current time, for each sub-model whose gages all
+                          have a measurement then (_kf_models_with_observations);
+                          t-route then routes from the posterior. A sub-model
+                          without measurements at that time is not filtered: its
+                          error covariance is only carried forward (P = A P A' + Q).
+                   False: t-route alone; the KF is not touched.
+        on_copy    True: run copies of t-route and the KF (e.g. a forecast from the
+                   current state); the coupled models stay where they are.
+        record     True: record t-route's discharge at each time from the start to
+                   the end of the run (get_results_dataframe): the posterior where
+                   the KF filtered at that time, otherwise t-route's own discharge.
+                   The last time is recorded as routed: it is filtered at the start
+                   of the next run (and that record replaced).
+        filter_at_start  filter at the start time even when use_kf is False (e.g. a
+                   forecast that starts from the best estimate now). Default: use_kf.
+
+        The KF filters at most once per time: a run that starts where another ended
+        filters that time only if it was not filtered yet.
+        """
+        if filter_at_start is None:
+            filter_at_start = use_kf
+        if on_copy:
+            coupled = (self.troute_bmi, self.kf_bmi)
+            self.troute_bmi, self.kf_bmi = copy.deepcopy(coupled)
+        try:
+            for k in range(int(num_steps)):
+                if use_kf or (k == 0 and filter_at_start):
+                    self._filter_now()                   # 1. KF at t -> q_t*
+                if record:
+                    self._record()                       # discharge at t (q_t* where filtered)
+                self._route()                            # 2. t-route t -> t + dt
+            if record:
+                self._record()                           # end of the run, as routed
+        finally:
+            if on_copy:
+                self.troute_bmi, self.kf_bmi = coupled
+
     def update(self):
-        '''
-        import pdb; pdb.set_trace()
-        # 1. Update troute model first
-        self.troute_model.update()
+        """One coupled step without recording: KF at t (if not done yet), then t-route t -> t + dt."""
+        self._filter_now()
+        self._route()
 
-        # 2. Build the crosswalk cache if this is the very first update
-        if self.index_crosswalk_cache is None:
-            self._reach_columns = self.troute_model.get_value_ptr("reach_list")
-            self._build_cache()
+    def warmup_with_KF(self, num_steps=96):
+        """Prepare the t-route model for simulation by exchanging information between t-route and KF for a specified number of warmup steps."""
+        self.run(num_steps, use_kf=True, on_copy=False, record=False)
 
+    def warmup_without_KF(self, num_steps=96):
+        """Prepare the t-route model for simulation by updating it without involving the KF model for a specified number of warmup steps."""
+        self.run(num_steps, use_kf=False, on_copy=False, record=False)
 
-        # 3. Pass values from Troute -> KF
-        self.KF_model.set_value("k", self.troute_model.get_value_ptr("k"))
-        self.KF_model.set_value("x", self.troute_model.get_value_ptr("x"))
-        self.KF_model.set_value("initial_discharge", self.troute_model.get_value_ptr("discharge"))
+    def forecast_only(self, num_steps=96):
+        """Forecast on a copy of the models: the KF at the current time (if not done yet), then t-route alone for num_steps steps, recording its discharge."""
+        self.run(num_steps, use_kf=False, on_copy=True, record=True, filter_at_start=True)
 
-        # 4. KF parses sorted arrays into unsorted clusters using the cache
-        self.KF_model.update_k_x_discharge(self.index_crosswalk_cache)
+    def _route(self):
+        """t-route routes one step, t -> t + kf_dt, from its initial discharge (the KF
+        posterior where it was set)."""
+        self.troute_bmi.update_until(self.troute_bmi.get_current_time() + self.kf_dt)
 
-        # 5. Update KF model
-        self.KF_model.update()
-
-        discharge = self.KF_model.get_value_ptr("discharge")
-
-        # 7. Pass the computed discharge from KF -> Troute for the next time step
-        self.troute_model.set_value("initial_discharge", discharge)
-        '''
+    def _filter_now(self):
         """
-        One coupled step of kf_dt seconds:
-          1. t-route routes from its current time t to t + kf_dt.
-          2. Its discharge (prior), K and X at t + kf_dt go to each KF sub-model,
-             aligned by segment ID to the sub-model's reach_ids; the KF clock is
-             set to t + kf_dt.
-          3. The KF filters at t + kf_dt (coupled mode: no routing in the KF).
-          4. The posterior is t-route's initial discharge for the next update.
+        KF at t-route's current time t, once per time:
+          a. t-route's state at t (discharge = prior, K and X) goes to every KF
+             sub-model, aligned by segment ID to the sub-model's reach_ids; the KF
+             clock is set to t.
+          b. Sub-models whose gages all have a measurement at t are filtered; the
+             others only carry their covariance forward.
+          c. The posterior of the filtered sub-models is t-route's initial discharge
+             for its next step.
         """
-        # 1. t-route: one step
-        self.troute_model.update_until(self.troute_model.get_current_time() + self.kf_dt)
         t_now = self._troute_time()
+        # once per time; kept on the KF model, so a copy (on_copy) has its own
+        if getattr(self.kf_bmi, "_coupled_filter_time", None) == t_now:
+            return
+        self.kf_bmi._coupled_filter_time = t_now
+        models = self.kf_bmi.model_collection.models
 
-        # 2. t-route -> KF, by segment ID
+        # a. t-route -> KF, by segment ID (all sub-models: the covariance of an
+        #    unfiltered one is carried forward with these K and X too)
         states = self._troute_states()
-        for name, model in self.KF_model.model_collection.models.items():
+        for name, model in models.items():
             ids = self._kf_segment_ids[name]
             state = states.reindex(ids)
             if state[["qd0", "x0", "k0"]].isna().any().any():
@@ -775,84 +1086,294 @@ class Interface:
                 raise ValueError(f"t-route has no state for KF sub-model {name} reach(es) "
                                  f"{missing[:5].tolist()} at {t_now}")
 
-            # Muskingum K, X of t-route's step t -> t + kf_dt, and the coefficients
+            # Muskingum K, X of t-route's step that ended at t (at t0: from the restart)
             model.K[:] = state["k0"].to_numpy(np.float64)
             model.X[:] = state["x0"].to_numpy(np.float64)
             model.compute_muskingum_coeffs()
             model.set_transmissive_boundary(self._kf_outlets[name])   # recomputing resets the outlet
 
-            # prior discharge at t + kf_dt, and the inflows that go with it
+            # prior discharge at t, and the inflows that go with it
             model.o_t_next[:] = state["qd0"].to_numpy(np.float64)
             model.i_t_next[:] = _inflows_from_outflows(model)
 
-            # KF clock = t-route's time, so the filter takes the measurement at t + kf_dt
+            # KF clock = t-route's time, so the filter takes the measurement at t
             model.datetime = t_now
 
-        # 3. KF: filter at t + kf_dt
-        self.KF_model.update()
+        # b. filter the sub-models with measurements at t; carry the others' covariance
+        gaged = [name for name, gages in self._kf_gages.items() if gages]
+        filtered = self._kf_models_with_observations(t_now)
+        skipped = [name for name in gaged if name not in filtered]
+        self._kf_log.append({"time": t_now, "filtered": filtered, "no_observations": skipped})
 
-        # 4. KF -> t-route: posterior discharge for the next update, at the KF reaches'
-        # positions on t-route's segment grid
-        reach_list = np.asarray(self.KF_model.get_value_ptr("reach_list")).astype(np.int64)
-        posterior = np.asarray(self.KF_model.get_value_ptr("posterior_discharge"), dtype=np.float64)
-        self.troute_model.set_value_at_indices(
+        for name in skipped:
+            self._predict_covariance(models[name])
+        if not filtered:
+            return                               # nothing to filter: t-route's discharge stands
+
+        # unbind the skipped sub-models' filters for this update only
+        unbound = {name: models[name].callbacks.pop("kf") for name in skipped}
+        try:
+            self.kf_bmi.update()
+        finally:
+            for name, kf in unbound.items():
+                models[name].callbacks["kf"] = kf
+
+        # c. KF -> t-route: posterior of the filtered sub-models, at their reaches'
+        #    positions on t-route's segment grid, for its next step
+        reach_list = np.asarray(self.kf_bmi.get_value_ptr("reach_list")).astype(np.int64)
+        posterior = np.asarray(self.kf_bmi.get_value_ptr("posterior_discharge"), dtype=np.float64)
+        filtered_ids = np.concatenate([self._kf_segment_ids[name] for name in filtered])
+        keep = np.isin(reach_list, filtered_ids)
+        self.troute_bmi.set_value_at_indices(
             "channel_exit_water_x-section__initial_volume_flow_rate",
-            self._segment_position.loc[reach_list].to_numpy(),
-            posterior,      
+            self._segment_position.loc[reach_list[keep]].to_numpy(),
+            posterior[keep],
         )
 
-        
-    def warmup_with_KF(self, num_steps=96):
-        """Prepare the t-route model for simulation by exchanging information between t-route and KF for a specified number of warmup steps."""
-        for _ in range(num_steps):
-            self.update()
+    def _kf_models_with_observations(self, time):
+        """
+        KF sub-models to filter at `time`: those with gages whose every gage has an
+        observation at that time (observation_availability). A time outside the KF
+        window, or not on its time grid, has none.
+        """
+        available = self._obs_available
+        if available.empty or time not in available.index:
+            return []
+        row = available.loc[time]
+        return [name for name, gages in self._kf_gages.items()
+                if gages and bool(row.reindex(gages, fill_value=False).all())]
 
+    @staticmethod
+    def _predict_covariance(model):
+        """
+        Carry a sub-model's KF error covariance forward one step without a
+        measurement: P = A P A' + Q, the prediction half of KalmanFilter.filter, with
+        the sub-model's current Muskingum coefficients (this step's K and X).
+        """
+        kf = model.callbacks.get("kf")
+        if kf is None:
+            return
+        sub_startnodes = model.startnodes[model.indegree == 0]
+        out = np.empty(kf.P_t_next.shape)
+        P_t_next = _aqat_par(kf.P_t_next, out, sub_startnodes, model.endnodes,
+                             model.alpha, model.beta, model.chi, model.indegree)
+        P_t_next += kf.Q_cov
+        kf.P_t_prev = kf.P_t_next
+        kf.P_t_next = P_t_next
+        kf.datetime = model.datetime
 
-    def warmup_without_KF(self, num_steps=96):
-        """Prepare the t-route model for simulation by updating it without involving the KF model for a specified number of warmup steps."""
-        for _ in range(num_steps):
-            self.troute_model.update_until(self.troute_model.get_current_time() + self.kf_dt)
+    def _record(self):
+        """Record t-route's current time and discharge (with the KF posterior where it
+        filtered at this time). If this time is already the last one recorded (e.g.
+        the end of the previous run, now filtered), that row is replaced."""
+        time = self._troute_time()
+        discharge = self._troute_discharge()
+        if self._reach_columns is None:
+            self._reach_columns = discharge.index
+        row = discharge.reindex(self._reach_columns).to_numpy(np.float64).copy()
+        if self._time_history and self._time_history[-1] == time:
+            self._discharge_history[-1] = row
+        else:
+            self._time_history.append(time)
+            self._discharge_history.append(row)
 
+    # -----------------------------------------------------------------------
+    # Operational cycle (one process per cycle, see run_cycle.py)
+    #
+    # A cycle at clock time T (`now`):
+    #   T* = T - lookback       t-route starts here, from the restart written at T* by
+    #                           an earlier cycle (posterior q where there were
+    #                           measurements, otherwise t-route's own; k, x of the
+    #                           step into T*)
+    #   KF period               every step from T* up to the last time with a
+    #                           measurement (up to T, or later when there are
+    #                           estimates after T): KF at t, then t-route t -> t + dt
+    #   forecast                t-route alone to T + forecast
+    #   restart for next cycle  written at T* + cycle (= next cycle's T*), after the KF
+    #                           at that time if there was one
+    # With lookback 0 the cycle starts at T from the restart at T.
+    # -----------------------------------------------------------------------
+    @classmethod
+    def run_cycle(cls, yaml_file_path_troute, yaml_file_path_KF, now, lookback_hours=1.0,
+                  forecast_hours=6.0, cycle_hours=1.0, output_dir=None,
+                  extra_measurements=None, keep_cycle_configs=False):
+        """
+        Run one operational cycle at clock time `now` (see the outline above) and write
+        its results. The t-route and KF YAMLs are the usual ones; the cycle writes
+        copies of them next to the originals with its own times (start_datetime,
+        restart files, nts; KF start/end dates) and removes them afterwards.
 
-    def forecast_only(self, num_steps=96):
-        '''
-        troute_model_forecast = copy.deepcopy(self.troute_model)
+        now                 cycle clock time T (naive = UTC)
+        lookback_hours      T* = now - lookback_hours: where t-route starts (restart)
+        forecast_hours      the run ends at now + forecast_hours
+        cycle_hours         time to the next cycle: the restart for it is written at
+                            T* + cycle_hours
+        output_dir          where results go (default: <t-route YAML folder>/output/kf_cycles)
+        extra_measurements  measurements from another source, e.g. estimates after now
+                            (see merge_observations)
+        keep_cycle_configs  keep the cycle's YAML copies (for checking)
+        Returns the Interface after the run; its files are listed in .cycle_outputs.
+        """
+        troute_yaml = Path(yaml_file_path_troute).resolve()
+        kf_yaml = Path(yaml_file_path_KF).resolve()
+        now = _as_utc(now)
+        t_star = now - pd.Timedelta(hours=float(lookback_hours))
+        restart_time = t_star + pd.Timedelta(hours=float(cycle_hours))
+        end_time = now + pd.Timedelta(hours=float(forecast_hours))
+        stamp = f"{now:%Y%m%d%H%M}"
 
-        #output the first time step as well
-        self._time_history.append(troute_model_forecast.get_current_datetime())
-        discharge = troute_model_forecast.get_value_ptr("discharge")
-        self._discharge_history.append(discharge.copy())
+        # ---- the cycle's copies of the two YAMLs (next to the originals, so their
+        #      relative paths still hold)
+        with open(troute_yaml) as f:
+            troute_cfg = yaml.safe_load(f)
+        compute = troute_cfg.setdefault("compute_parameters", {})
+        restart_params = compute.setdefault("restart_parameters", {})
+        forcing_params = compute.setdefault("forcing_parameters", {})
+        dt = int(forcing_params["dt"])
+        n_steps = (end_time - t_star).total_seconds() / dt
+        if n_steps < 1 or abs(n_steps - round(n_steps)) > 1e-9:
+            raise ValueError(f"the cycle {t_star} -> {end_time} is not a whole number of "
+                             f"t-route steps of {dt} s.")
+        n_steps = int(round(n_steps))
+        _check_cycle_times(t_star, restart_time, end_time, dt)
+        restart_folder = _restart_folder(restart_params, troute_cfg.get("output_parameters"))
+        restart_params["start_datetime"] = f"{t_star:%Y-%m-%d %H:%M:%S}"
+        restart_params["lite_channel_restart_file"] = str(restart_folder / f"channel_restart_{t_star:%Y%m%d%H%M}")
+        if restart_params.get("lite_waterbody_restart_file"):
+            restart_params["lite_waterbody_restart_file"] = str(
+                restart_folder / f"waterbody_restart_{t_star:%Y%m%d%H%M}")
+        forcing_params["nts"] = n_steps
 
-        """Update the t-route model for a specified number of steps without involving the KF model."""
-        for _ in range(num_steps):
-            troute_model_forecast.update()
-            # 6. Save the forecast outputs to the history lists for later retrieval
-            current_time = troute_model_forecast.get_current_datetime()
+        # KF.yaml is read line by line as "key: value" (bmi_kf.load_config), so only its
+        # start_date and end_date lines are replaced, and the rest is kept as written
+        kf_lines = Path(kf_yaml).read_text(encoding="utf-8").splitlines()
+        kf_times = {"start_date": f'"{t_star:%Y-%m-%d %H:%M:%S}"',
+                    "end_date": f'"{end_time:%Y-%m-%d %H:%M:%S}"'}
+        for i, line in enumerate(kf_lines):
+            key = line.split(":", 1)[0].strip()
+            if key in kf_times:
+                kf_lines[i] = f"{key}: {kf_times.pop(key)}"
+        kf_lines += [f"{key}: {value}" for key, value in kf_times.items()]
 
-            self._time_history.append(current_time)
+        cycle_troute_yaml = troute_yaml.with_name(f".cycle_{stamp}_{troute_yaml.name}")
+        cycle_kf_yaml = kf_yaml.with_name(f".cycle_{stamp}_{kf_yaml.name}")
+        with open(cycle_troute_yaml, "w") as f:
+            yaml.safe_dump(troute_cfg, f, sort_keys=False)
+        cycle_kf_yaml.write_text("\n".join(kf_lines) + "\n", encoding="utf-8")
 
-            discharge = troute_model_forecast.get_value_ptr("discharge")
-            self._discharge_history.append(discharge.copy())
+        try:
+            interface = cls(cycle_troute_yaml, cycle_kf_yaml, extra_measurements=extra_measurements)
+        finally:
+            if not keep_cycle_configs:
+                cycle_troute_yaml.unlink(missing_ok=True)
+                cycle_kf_yaml.unlink(missing_ok=True)
 
-        # discharge = troute_model_forecast.get_value_ptr("discharge")
-        del troute_model_forecast  # Clean up the forecast model to free memory
-        '''
-        """Update a copy of the t-route model for a specified number of steps (kf_dt each) without involving the KF model."""
-        troute_model_forecast = copy.deepcopy(self.troute_model)
-        # output the first time step as well: the discharge the forecast starts from
-        # (including the last KF posterior, which the copy applies on its first update)
-        discharge = self._troute_discharge(troute_model_forecast)
-        self._reach_columns = discharge.index
-        self._time_history.append(self._troute_time(troute_model_forecast))
-        self._discharge_history.append(discharge.to_numpy().copy())
- 
-        for _ in range(num_steps):
-            troute_model_forecast.update_until(troute_model_forecast.get_current_time() + self.kf_dt)
-            # Save the forecast outputs to the history lists for later retrieval
-            self._time_history.append(self._troute_time(troute_model_forecast))
-            discharge = self._troute_states(troute_model_forecast)["qd0"].reindex(self._reach_columns)
-            self._discharge_history.append(discharge.to_numpy(np.float64).copy())
-        del troute_model_forecast  # Clean up the forecast model to free memory      
+        restart_dir = troute_yaml.parent / restart_folder
+        output_dir = Path(output_dir) if output_dir else troute_yaml.parent / "output" / "kf_cycles"
+        interface._run_cycle_steps(n_steps, restart_time, restart_dir)
+        interface.cycle_outputs = interface._write_cycle_outputs(output_dir, stamp)
+        return interface
+
+    def _run_cycle_steps(self, n_steps, restart_time, restart_dir):
+        """
+        The cycle's steps from t-route's start time T*: at every time t up to the last
+        measurement, KF at t (sub-models with measurements at t) then t-route t -> t + dt;
+        after that t-route alone. The restart for the next cycle is written at
+        restart_time, after the KF at that time. A sub-model without measurements at t
+        gets only the covariance prediction at t; this goes on up to restart_time even
+        when all measurements stop before it, so the saved P is the one at restart_time. Every time is recorded, with a phase
+        column: "kf" up to the last measurement, then "forecast".
+        """
+        self._load_kf_restart(restart_dir)                # KF error covariance from the last cycle
+        last_kf_time = self.last_measurement_time()
+        self._phase = []
+        for k in range(n_steps + 1):
+            t = self._troute_time()
+            in_kf_period = last_kf_time is not None and t <= last_kf_time
+            if in_kf_period or t <= restart_time:
+                # KF at t -> posterior at t, for the sub-models with measurements at t;
+                # the others get only the covariance prediction (P = A P A^T + Q).
+                # Also after the last measurement, up to the restart time, so the P
+                # saved for the next cycle is carried to the restart time (no
+                # measurements there: t-route's discharge is left as it is).
+                self._filter_now()
+            if t == restart_time:
+                self.write_restart(restart_dir)           # next cycle's start
+            self._record()
+            self._phase.append("kf" if in_kf_period else "forecast")
+            if k < n_steps:
+                self._route()                             # t-route t -> t + dt
+
+    def last_measurement_time(self):
+        """The last KF time with a measurement at any gage, or None."""
+        available = getattr(self, "_obs_available", None)
+        if available is None or available.empty:
+            return None
+        any_gage = available.any(axis=1)
+        return any_gage[any_gage].index.max() if any_gage.any() else None
+
+    def write_restart(self, restart_dir):
+        """
+        Write t-route's lite restart files at its current time t, as t-route writes them
+        (channel_restart_<t>, waterbody_restart_<t>), with the KF posterior as qd0 where
+        the KF filtered at t; k0, x0 are those of t-route's step into t. Also writes the
+        KF error covariance (kf_restart_<t>.npz) for the next cycle.
+        """
+        t = self._troute_time()
+        network = self.troute_core._network
+        q0 = network.q0.copy()
+        discharge = self._troute_discharge()             # with the posterior where filtered
+        common = q0.index.intersection(discharge.index)
+        q0.loc[common, "qd0"] = discharge.loc[common].to_numpy()
+        nhd_io.write_lite_restart(q0, network._waterbody_df, t.tz_convert(None).to_pydatetime(),
+                                  {"lite_restart_output_directory": str(restart_dir)})
+
+        covariances = {}
+        for name, model in self.kf_bmi.model_collection.models.items():
+            kf = model.callbacks.get("kf")
+            if kf is not None:
+                covariances[f"{name}__P"] = np.asarray(kf.P_t_next)
+                covariances[f"{name}__reach_ids"] = np.asarray(model.reach_ids, dtype=str)
+        if covariances:
+            np.savez(Path(restart_dir) / f"kf_restart_{t:%Y%m%d%H%M}.npz", **covariances)
+        LOG.info(f"cycle restart written at {t} in {restart_dir}")
+
+    def _load_kf_restart(self, restart_dir):
+        """
+        KF error covariance at the start time from the last cycle (kf_restart_<t>.npz),
+        for each sub-model with the same reaches; otherwise the KF YAML's initial one.
+        """
+        path = Path(restart_dir) / f"kf_restart_{self._troute_time():%Y%m%d%H%M}.npz"
+        if not path.is_file():
+            LOG.info(f"no KF restart {path}; the KF starts from its initial covariance")
+            return
+        saved = np.load(path)
+        for name, model in self.kf_bmi.model_collection.models.items():
+            kf = model.callbacks.get("kf")
+            key = f"{name}__P"
+            if kf is None or key not in saved:
+                continue
+            if list(saved[f"{name}__reach_ids"]) != [str(r) for r in model.reach_ids]:
+                LOG.warning(f"KF restart {path}: sub-model {name} has other reaches; not used")
+                continue
+            kf.P_t_next = saved[key].copy()
+            kf.P_t_prev = saved[key].copy()
+
+    def _write_cycle_outputs(self, output_dir, stamp):
+        """The cycle's discharge (all times, with the phase) and KF log as CSV files."""
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        results = self.get_results_dataframe()
+        results.insert(0, "phase", self._phase[:len(results)])
+        discharge_file = output_dir / f"cycle_{stamp}_discharge.csv"
+        kf_log_file = output_dir / f"cycle_{stamp}_kf_log.csv"
+        results.to_csv(discharge_file, index_label="time")
+        self.get_kf_log().to_csv(kf_log_file, index=False)
+        return {"discharge": discharge_file, "kf_log": kf_log_file}
+
+    def get_kf_log(self):
+        """Per KF time: time, sub-models filtered, sub-models without measurements."""
+        return pd.DataFrame(self._kf_log)
 
     def get_results_dataframe(self):
         """Constructs and returns the DataFrame on-demand after the forecast simulation."""
