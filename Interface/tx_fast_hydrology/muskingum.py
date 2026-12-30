@@ -525,7 +525,7 @@ class Muskingum:
         # Execute pre-simulation callbacks
         for _, callback in self.callbacks.items():
             callback.__on_simulation_start__()
-        import pdb; pdb.set_trace()
+        
         if simulation_start_only:
             # Coupled to t-route: t-route has already routed to self.datetime and set
             # o_t_next (prior) and K, X. Only the pre-simulation callbacks run (the

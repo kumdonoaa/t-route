@@ -466,7 +466,9 @@ class bmi_troute(Bmi):
             if len(missing) > 0:
                 raise ValueError(f"{name}: {len(missing)} segment(s) have no initial state, "
                                  f"e.g. {list(missing[:5])}.")
-            network._q0.loc[ids, 'qd0'] = initial[given]
+            # cast to qd0's own dtype (t-route keeps states as float32): the same rounding
+            # pandas did implicitly, without its FutureWarning on incompatible dtypes
+            network._q0.loc[ids, 'qd0'] = initial[given].astype(network._q0['qd0'].dtype)
         initial[:] = np.nan
 
     def _grid_of(self, var_name):

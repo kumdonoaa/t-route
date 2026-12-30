@@ -111,6 +111,15 @@ class AsyncSimulation(Simulation):
         return self.outputs
 
     async def _main(self):
+        # indegree is the number of upstream sub-models feeding into each sub-model. 
+        # _main uses it to run the sub-models in upstream-to-downstream order, because 
+        # a sub-model can only be routed once all the sub-models flowing into it are finished.
+        # In troute coupled mode, none of this ordering takes effect:
+        # The Interface builds its model collection without connections between sub-models, 
+        # so every model.sources is empty and every indegree is 0. _main starts all sub-models at once.
+        # In coupled mode, _simulate returns before _accumulate, so no indegree is ever decremented
+        # and no downstream task is started from there. Nothing needs to be: the KF only filters at t,
+        # and t-route moves water between sub-models when it routes.
         indegree = {model.name : len(model.sources) for model 
                     in self.model_collection.models.values()}
         self._indegree = indegree
@@ -122,13 +131,28 @@ class AsyncSimulation(Simulation):
                     taskgroup.create_task(self._simulate(taskgroup, model, inputs,
                                                         name))
 
+
     async def _simulate(self, taskgroup, model, inputs, name):
         logger.debug(f'Started job for sub-watershed {name}')
         start_time = model.datetime
         outputs = {}
+        # model.o_t_next is always t-route's discharge at the current time t, the prior. 
+        # But outputs[start_time] doesn't keep that prior, for two reasons below. What ends up 
+        # in outputs for a filtered sub-model is the posterior in the loop below 
+        # ("outputs[current_time] = o_t_next").    
         outputs[start_time] = model.o_t_next
-        kwargs = {'simulation_start_only': True} if self.coupled_to_troute else {}        
+        kwargs = {'simulation_start_only': True} if self.coupled_to_troute else {}   
 
+        # In standalone use (routing, simulation_start_only=False), simulate_iter routes step by 
+        # step. Each step advances the clock, model.datetime += timedelta inside step_iter, then 
+        # yields:     
+        # start_time = 02:00
+        # yield 1 -> state.datetime = 02:05
+        # yield 2 -> state.datetime = 02:10
+        # ...
+        # In coupled mode (simulation_start_only=True), simulate_iter runs only the start callbacks 
+        # (the KF filter) and yields once, without routing or advancing the clock, thus 
+        # state.datetime = start_time.
         for state in model.simulate_iter(inputs, **kwargs):
             current_time = state.datetime
             o_t_next = state.o_t_next
@@ -140,10 +164,20 @@ class AsyncSimulation(Simulation):
         self.outputs[name] = outputs
         
         if self.coupled_to_troute:
-            # One row: the posterior at the current time. Move the clock to the
-            # next t-route time (BmiKF reads this row at datetime - timedelta).
+            # That line moves each sub-model's KF clock forward one step after it's been filtered, 
+            # but it doesn't decide which time the KF works at. t-route's clock does. The Interface 
+            # sets the KF's time from t-route at the start of every step, overwriting whatever this line left.
             # No routing happened, so nothing is passed to downstream sub-models.
-            model.datetime += model.timedelta
+
+            # Note that time progression in troute-kf coupled model is as follows:
+            # t-route clock = t
+            # Interface:  model.datetime = t            <- decides the KF time
+            # filter at t
+            # _simulate:  model.datetime = t + dt       <- your line
+            # bmi_kf:     reads the row at (t + dt) - dt = t
+            # t-route routes t -> t + dt
+            # next step:    Interface sets model.datetime = t + dt again (from t-route)
+            model.datetime += model.timedelta           
             return
         
         taskgroup.create_task(self._accumulate(taskgroup, outputs, name))

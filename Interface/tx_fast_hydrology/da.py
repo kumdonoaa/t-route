@@ -90,7 +90,6 @@ class KalmanFilter(BaseCallback):
 
     def filter(self):
         # Implements KF after step is called
-        import pdb; pdb.set_trace()
         P_t_prev = self.P_t_next
         i_t_next = self.model.i_t_next
         o_t_next = self.model.o_t_next
@@ -135,7 +134,6 @@ class KalmanFilter(BaseCallback):
         self.gain = gain
         # Update time
         self.datetime = datetime
-        import pdb; pdb.set_trace()
 
 
 class KalmanSmoother(KalmanFilter):

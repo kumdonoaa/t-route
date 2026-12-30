@@ -17,7 +17,6 @@ import pandas as pd
 
 from tx_fast_hydrology.simulation import AsyncSimulation
 from tx_fast_hydrology.da import KalmanFilter
-from tx_fast_hydrology.muskingum import ModelCollection
 
 
 def describe(mc, label):
@@ -103,126 +102,112 @@ def dump_model_collection(model_collection, csv_path, label=""):
     return reaches
 
 
+class KalmanFilterAvailableGages(KalmanFilter):
+    """
+    tx_fast_hydrology's KalmanFilter, filtering at each time with only the gages that
+    have a measurement then. The coupling (Interface._filter_now) sets `available`
+    before each filter: one bool per gage, in the order of self.measurements.columns
+    (None or all True = every gage, exactly KalmanFilter.filter).
+
+    With some gages missing, filter() runs on the subset: the gage selector s, the
+    measurement noise R_cov and the measurement vector Z are reduced to the available
+    gages for that call (s and R_cov are put back after it). Everything else (the
+    covariance prediction, gain, posterior and its spread over the sub-model) is
+    KalmanFilter.filter unchanged.
+    """
+
+    def __init__(self, model, measurements, Q_cov, R_cov, P_t_init):
+        super().__init__(model, measurements, Q_cov, R_cov, P_t_init)
+        self.available = None        # bool per gage (measurements.columns order), set per time
+        self._use = None             # the mask in use during filter()
+
+    def filter(self):
+        mask = None if self.available is None else np.asarray(self.available, dtype=bool)
+        if mask is None or mask.all():
+            # If there's no mask, or every gage is available, it runs the original KalmanFilter.filter() as is 
+            # and returns. Nothing below runs. This is the usual case when all gages report.
+            return super().filter()                      # every gage: unchanged
+        if not mask.any():
+            raise ValueError("KalmanFilterAvailableGages: no gage available; the coupling "
+                             "should not filter this sub-model at this time.")
+        full_s, full_R = self.s, self.R_cov
+        s = full_s.copy()
+        s[self.reach_indices[~mask]] = False             # reaches of the missing gages
+        self.s = s
+        self.R_cov = full_R[np.ix_(mask, mask)]
+        self._use = mask
+        try:
+            # This runs the original KalmanFilter.filter() with the reduced s, R_cov and Z: 
+            # the prediction of P, the gain, the posterior discharge and the posterior P. 
+            # Those use the whole sub-model and are unchanged. The return hands back whatever 
+            # filter() returns.
+            return super().filter()
+        finally:
+            # It always runs once the try block is left, whichever way that happens.
+            # This puts back the full s and R_cov and clears _use, so the next time step starts 
+            # from the full set of gages and gets its own mask.
+            self.s, self.R_cov, self._use = full_s, full_R, None
+
+    def interpolate_input(self, datetime, method="linear"):
+        """Measurements at `datetime`; only the available gages while filtering a subset."""
+        z = super().interpolate_input(datetime, method)
+        return z if self._use is None else np.asarray(z)[self._use]
+
 
 class bmi_kf:
-    """BMI wrapper for the TX fast hydrology model collection with DA."""
+    """
+    BMI wrapper for the TX fast hydrology Kalman filter, coupled to t-route only:
+    t-route routes; at each KF time this filters t-route's discharge with the gage
+    observations (Interface/Interface.py drives both).
+    """
 
     _INPUT_VAR_NAMES = ("k", "x", "prior_discharge")
     _OUTPUT_VAR_NAMES = ("reach_list", "posterior_discharge")
 
-    def load_config(self, config_path="KF.yaml"):
-        config = {}
-        with open(config_path, "r", encoding="utf-8") as file:
-            for line in file:
-                if line.strip():
-                    key, value = line.split(":", 1)
-                    config[key.strip()] = value.strip().strip('"')
-        return config
+    # ------------------------------------------------------------------
+    # Coupling inputs, set by the Interface (Interface/Interface.py) before initialize():
+    #   troute_model_collection  ModelCollection built from t-route's gage subnetworks
+    #                            (reach IDs = t-route segment IDs, K/X/o_t from t-route)
+    #   troute_measurements      gage observations from t-route's usgs_df: index = KF
+    #                            times (UTC), columns = reach IDs (str); may be empty
+    #   troute_start_date,       t-route's simulation window (start_datetime and
+    #   troute_end_date          start + nts * dt in the t-route YAML)
+    # This BMI runs only coupled to t-route: t-route routes, the KF filters. There is
+    # no configuration file, no forcing and no stand-alone routing.
+    # ------------------------------------------------------------------
+    troute_model_collection = None
+    troute_measurements = None
+    troute_start_date = None
+    troute_end_date = None
+    dump_model_collection_csv = None # optional CSV path: write the model collection (debugging)
 
-    def load_and_build_inputs(self, config):     
-        # -------------------------------------
-        #           model_collection
-        #--------------------------------------
-        # Model layout: the collection Interface built from t-route's gage subnetworks
-        # (self.troute_model_collection), otherwise from the JSON file in KF.yaml
-        model_collection = getattr(self, "troute_model_collection", None)
-        if model_collection is None:
-            model_collection = ModelCollection.from_file(config["network_file_path"])
+    def _coupling_inputs(self):
+        """The coupling inputs set by the Interface; stops when one is missing."""
+        missing = [name for name in ("troute_model_collection", "troute_start_date", "troute_end_date")
+                   if getattr(self, name) is None]
+        if missing:
+            raise RuntimeError(f"bmi_kf runs only coupled to t-route: set {', '.join(missing)} "
+                               "(the Interface does) before initialize().")
+        model_collection = self.troute_model_collection
+        dt = int(model_collection.timedelta.total_seconds())
+        start = pd.Timestamp(self.troute_start_date)
+        end = pd.Timestamp(self.troute_end_date)
+        times = pd.date_range(start, end, freq=f"{dt}s")
+        reach_ids = list(itertools.chain.from_iterable(
+            model.reach_ids for model in model_collection.models.values()))
 
-        # test:
-        #describe(model_collection, 'bmi_KF')
-        dump_model_collection(model_collection, "model_collection_bmi_KF.csv", label="bmi_KF")
-        import pdb; pdb.set_trace()
-        dt = model_collection.timedelta.seconds
-        start_date = config["start_date"]
-        end_date = config["end_date"]
+        measurements = self.troute_measurements
+        if measurements is None:                          # no observations at all
+            measurements = pd.DataFrame(index=times, dtype=np.float64)
 
-        # Every reach of every sub-model (the KF state). AsyncSimulation slices
-        # inputs[model.reach_ids] per sub-model, so inputs needs all of them as columns.
-        # (Also used by the CSV measurements path below.)
-        input_columns = list(
-            itertools.chain.from_iterable(
-                [model.reach_ids for model in model_collection.models.values()]
-            )
-        )
+        # inputs: t-route routes, so the KF gets no lateral inflow; zeros on the KF time
+        # grid, one column per KF reach (AsyncSimulation slices them by reach_ids)
+        inputs = pd.DataFrame(0.0, index=times, columns=reach_ids)
+        return model_collection, measurements, inputs, dt, start
 
-        # -------------------------------------
-        #           measurements
-        #--------------------------------------
-        # Measurements: the table Interface built from t-route's usgs_df
-        # (self.troute_measurements), otherwise from the CSV files in KF.yaml
-        measurements = getattr(self, "troute_measurements", None)
-          
-        if measurements is None:
-            measurements = pd.read_csv(config["measurement_file_path"], index_col=0)
-            measurements.index = pd.to_datetime(measurements.index)
-            measurements.columns = measurements.columns.astype(str)
-
-            usgs_to_comid = pd.read_csv(config["usgs_to_comid_file_path"], index_col=0)
-            usgs_to_comid["gage_id"] = usgs_to_comid["gage_id"].astype(str)
-            usgs_to_comid["comid"] = usgs_to_comid["comid"].astype(str)
-            usgs_to_comid = usgs_to_comid[usgs_to_comid["comid"].isin(input_columns)]
-            usgs_to_comid = pd.Series(
-                usgs_to_comid["comid"].values,
-                index=usgs_to_comid["gage_id"].values,
-            )
-
-            measurements = measurements[usgs_to_comid.index]
-            measurements.columns = measurements.columns.map(usgs_to_comid)
-            
-            # Subset measurements by the specified time window
-            measurements = measurements.loc[start_date : end_date]
-            measurements = measurements.dropna(axis=1)
-            measurements = measurements.loc[:, ~(measurements == 0.0).all(axis=0).values]
-            measurements = measurements.loc[:, ~measurements.columns.duplicated()].copy()
-            measurements = measurements.resample(f"{dt}s").mean().interpolate().ffill().bfill()
-        
-        # -------------------------------------
-        #               inputs
-        #--------------------------------------
-        # Coupled to t-route: lateral inflow is not used, so inputs are all zeros on the
-        # same time grid as measurements (time step dt and time window), one column per KF reach.
-        # Standalone: lateral inflow from the forcing CSV (below).
-        inputs = pd.DataFrame(0.0, index=measurements.index.copy(), columns=input_columns)
- 
-        if not self.coupled_to_troute:
-            forcing = pd.read_csv(config["forcing_file_path"], index_col=0)
-            streamflow = pd.read_csv(config["streamflow_file_path"], index_col=0)
-
-            forcing.index = pd.to_datetime(forcing.index)
-            streamflow.index = pd.to_datetime(streamflow.index)
-
-            # Subset forcing and streamflow by the specified time window
-            forcing = forcing.loc[start_date:end_date]
-            streamflow = streamflow.loc[start_date:end_date]
-
-            forcing.columns = forcing.columns.astype(str)
-            streamflow.columns = streamflow.columns.astype(str)
-
-            input_columns = list(
-                itertools.chain.from_iterable(
-                    [model.reach_ids for model in model_collection.models.values()]
-                )
-            )
-            inputs = pd.DataFrame(0.0, index=forcing.index.copy(), columns=input_columns)
-
-            for col in inputs.columns:
-                if col in forcing.columns:
-                    inputs[col] = forcing[col]
-
-            inputs = inputs.resample(f"{dt}s").mean()
-            inputs = inputs.interpolate().bfill().ffill()
-            assert not inputs.isnull().any().any()
-
-            #TO BE REMOVED: no topological relationship is provided anywhere
-            #for downstream_reach, upstream_reach in UPSTREAM_INPUTS.items():
-            #    if upstream_reach in streamflow.columns:
-            #        inputs[downstream_reach] += streamflow[upstream_reach]
-        import pdb; pdb.set_trace()
-        return model_collection, measurements, inputs, dt
-    
-    def prepare_model(self, model_collection, measurements, dt, config):
-        import pdb; pdb.set_trace()
+    def prepare_model(self, model_collection, measurements, dt, start):
+        """Bind a Kalman filter to every sub-model with gages, set the outlets as
+        transmissive boundaries, and set the KF clock to t-route's start."""
         for model in model_collection.models.values():
             model_sites = [
                 reach_id for reach_id in model.reach_ids if reach_id in measurements.columns
@@ -232,47 +217,42 @@ class bmi_kf:
                 Q_cov = 1.0 * np.eye(model.n)
                 R_cov = 1.0 * np.eye(basin_measurements.shape[1])
                 P_t_init = Q_cov.copy()
-                kf = KalmanFilter(model, basin_measurements, Q_cov, R_cov, P_t_init)
+                kf = KalmanFilterAvailableGages(model, basin_measurements, Q_cov, R_cov, P_t_init)
                 model.bind_callback(kf, key="kf")
 
         for model in model_collection.models.values():
             outlet = model.startnodes[model.startnodes == model.endnodes].item()
             model.set_transmissive_boundary(outlet)
 
-        timedelta = pd.to_timedelta(dt, unit="s")
-
-        for model_name, model in model_collection.models.items():
-            #if running KF conventionally, push back the start time by timedelta
-            if not self.coupled_to_troute:
-                model.datetime = pd.to_datetime(config["start_date"]) - timedelta
-            else:
-                model.datetime = pd.to_datetime(config["start_date"])
+        for model in model_collection.models.values():
+            model.datetime = start                        # t-route's start: the first KF time
         return model_collection
 
-    def initialize(self, config_file="KF.yaml"):
-        self.config_file = config_file
-        self.config = self.load_config(config_file) 
-        
-        # Parse coupled_to_troute (True = t-route provides domain, time step, observations,
-        # K/X and prior discharge through BMI; defaults to False). Old key `with_troute`
-        # is still accepted.
-        flag = self.config.get("coupled_to_troute", self.config.get("with_troute", "false"))
-        self.coupled_to_troute = str(flag).strip().lower() in ["true", "1", "yes", "t"]
-        
+    def initialize(self, config_file=None):
+        """
+        Set up the KF from the coupling inputs (see above). `config_file` is not used:
+        it is only there for the BMI signature.
+        """
         (
             self.model_collection,
             self.measurements,
             self.inputs,
             self.dt,
-        ) = self.load_and_build_inputs(self.config)
+            start,
+        ) = self._coupling_inputs()
+
+        # only test
+        if self.dump_model_collection_csv:
+            dump_model_collection(self.model_collection, self.dump_model_collection_csv, label="bmi_kf")
         
         self.model_collection = self.prepare_model(
             self.model_collection,
             self.measurements,
             self.dt,
-            self.config
+            start,
         )
-        self.simulation = AsyncSimulation(self.model_collection, self.inputs, coupled_to_troute=self.coupled_to_troute)
+        # coupled: each simulate() only filters at the current time (t-route routes)
+        self.simulation = AsyncSimulation(self.model_collection, self.inputs, coupled_to_troute=True)
         self.outputs_da = None
         self.input_var_store = {name: None for name in self._INPUT_VAR_NAMES}
         self.output_var_store = {name: None for name in self._OUTPUT_VAR_NAMES}
@@ -281,7 +261,7 @@ class bmi_kf:
         self._start_time = 0.0
         self._current_time = self._start_time
         self._time_step = float(self.model_collection.timedelta.total_seconds())
-        self._end_time = float("inf")
+        self._end_time = (pd.Timestamp(self.troute_end_date) - start).total_seconds()
         self._initialized = True
         self._sorted_indices = None
 
@@ -289,6 +269,7 @@ class bmi_kf:
         self.update_until(time_window=self.model_collection.timedelta.total_seconds())
 
     def update_until(self, time_window):
+        # check this call is made after initialize()
         self._require_initialized()
         model_timestep = self.model_collection.timedelta.total_seconds()
         if time_window % model_timestep != 0:
@@ -296,9 +277,16 @@ class bmi_kf:
                 "time_window must be expressible as a multiple of "
                 f"model_collection.timedelta. {model_timestep}"
             )
-
+        # troute-kf coupler always have n_steps = 1.
+        # self.model_collection.timedelta is set by dt in troute yaml file.
         n_steps = int(time_window / model_timestep)
         for _ in range(n_steps):
+            # self.simulation.simulate() creates the coroutine. Python looks up simulate on 
+            # the AsyncSimulation object and calls it. Because it's async def, Python:
+            # - creates a frame for this call, with self set to the AsyncSimulation instance and no other locals yet;
+            # - sets that frame's position to the start of the body of async def simulate(self)
+            # - wraps the frame in a coroutine object and returns it, without executing the first line after async def simulate(self)
+            # After that, self._run_async(coro) is called with that object
             outputs_da = self._run_async(
                 self.simulation.simulate()
             )
@@ -308,17 +296,13 @@ class bmi_kf:
             )
             self.output_var_store["reach_list"] = self.outputs_da.columns
 
-            #when run with t-route, we need the discharge for the same timestep
-            #however, the model_collection's datetime will be updated to be
-            #one step in the future
-            if not self.coupled_to_troute:
-                self.output_var_store["posterior_discharge"] = self.outputs_da.loc[
-                    self.model_collection.datetime
-                ].values
-            else:
-                self.output_var_store["posterior_discharge"] = self.outputs_da.loc[
-                    self.model_collection.datetime - self.model_collection.timedelta
-                ].values
+            # the posterior at the time just filtered; the model collection's clock has
+            # already moved one step ahead.
+            # Again, Because of "model.datetime += model.timedelta" in async def _simulate(), the clock is at t + dt, 
+            # so subtracting one step finds the row at t, the posterior just computed.
+            self.output_var_store["posterior_discharge"] = self.outputs_da.loc[
+                self.model_collection.datetime - self.model_collection.timedelta
+            ].values
 
         #sort the reach_list once and apply everytime when updating
         if self._sorted_indices is None:
@@ -327,7 +311,6 @@ class bmi_kf:
         self.output_var_store["reach_list"] = self.output_var_store["reach_list"][self._sorted_indices]
         self.output_var_store["posterior_discharge"] = self.output_var_store["posterior_discharge"][self._sorted_indices]
 
-        self._current_time += time_window
 
     def finalize(self):
         self._require_initialized()
@@ -351,8 +334,18 @@ class bmi_kf:
     def get_start_datetime(self):
         return self._start_datetime
 
+    def set_current_time(self, time):
+        """
+        Coupling: set the BMI clock to t-route's current time, in seconds since the start
+        (the time of the KF step being taken). Called by the Interface at every KF time,
+        so get_current_time() always matches t-route.
+        """
+        self._require_initialized()
+        self._current_time = float(time)
+
     def get_current_datetime(self):
-        return self.model_collection.datetime
+        """The date and time of get_current_time() (start date + BMI time)."""
+        return self._start_datetime + pd.Timedelta(seconds=self._current_time)
     
     def get_current_time(self):
         return self._current_time
@@ -452,22 +445,6 @@ class bmi_kf:
         self._validate_input_name(name)
         self.input_var_store[name] = src
 
-    def update_k_x_discharge(self, index_crosswalk_cache):
-        if self.input_var_store["k"] is None or self.input_var_store["x"] is None or self.input_var_store["prior_discharge"] is None:
-            raise ValueError("Cant update the value when one of the input variables is None")
-        else:
-            for model_name, model in self.model_collection.models.items():
-                #the input_var_store stores information according to the
-                #sorted reach_ids list. To map it back to how model accepts it
-                #index_crosswalk_cache is required
-                model.K = self.input_var_store["k"][index_crosswalk_cache[model_name]]
-                model.X = self.input_var_store["x"][index_crosswalk_cache[model_name]]
-                model.o_next = self.input_var_store["prior_discharge"][index_crosswalk_cache[model_name]]
-
-                #update the msukingum coefficients
-                model.compute_muskingum_coeffs(model.K, model.X)
-
-
     def set_value_at_indices(self, name, inds, src):
         return NotImplementedError
 
@@ -480,7 +457,6 @@ class bmi_kf:
 
         result = {}
         error = {}
-
         def runner():
             try:
                 result["value"] = asyncio.run(coro)
